@@ -222,6 +222,14 @@ class AddCustomObjectDependenciesTestCase(SimpleTestCase):
         cc = _change((self.co_label, 1), 'create', model, post={'name': 'x'})
         self.assertGraph(_build(field, cc), (field, cc))
 
+    def test_create_depends_on_created_field_its_model_lacks(self):
+        # The object's model predates the field, so only the data key ties them.
+        field = _change(
+            (FIELD_LABEL, 11), 'create', post={'custom_object_type': 1, 'name': 'sites', 'type': 'multiobject'}
+        )
+        cc = _change((self.co_label, 1), 'create', _model(), post={'name': 'x', 'sites': [5]})
+        self.assertGraph(_build(field, cc), (field, cc))
+
     def test_update_depends_on_created_target(self):
         target = _change((self.co_label, 2), 'create', self.model, post={'peers': []})
         cc = _change((self.co_label, 1), 'update', self.model, pre={'peers': []}, post={'peers': [2]})

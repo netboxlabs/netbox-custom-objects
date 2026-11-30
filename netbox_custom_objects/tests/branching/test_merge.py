@@ -10,6 +10,8 @@ from unittest import mock
 from django.contrib.contenttypes.models import ContentType
 from django.db import connection as main_conn
 
+from core.models import ObjectType
+from dcim.models import Site
 from extras.models import CustomFieldChoiceSet
 from netbox_custom_objects import models as co_models
 from netbox_custom_objects.models import (
@@ -380,6 +382,40 @@ class MergeReplayModelReuseTestCase(BranchingTestBase, _TestBase):
 
     def test_squash_merge_updates_existing_object_with_field_added_in_branch(self):
         self._assert_field_added_in_branch_is_merged_on_existing_object('squash')
+
+    def _assert_multiobject_field_added_in_branch_is_merged(self, strategy, edit_field):
+        site = Site.objects.create(name='Site 1', slug='site-1')
+        branch = _provision_branch(f'Replay multiobject {strategy}', strategy, self.user)
+        with activate_branch(branch), event_tracking(_make_request(self.user)):
+            field = CustomObjectTypeField.objects.create(
+                custom_object_type=CustomObjectType.objects.get(pk=self.cot.pk),
+                name='sites',
+                type='multiobject',
+                related_object_type=ObjectType.objects.get_for_model(Site),
+            )
+            model = CustomObjectType.objects.get(pk=self.cot.pk).get_model()
+            model.objects.create(label='linked').sites.set([site])
+            if edit_field:
+                # The field's last change is now later than the object's.
+                field = CustomObjectTypeField.objects.get(pk=field.pk)
+                field.snapshot()
+                field.label = 'Sites'
+                field.save()
+        CustomObjectType.objects.get(pk=self.cot.pk).get_model()
+
+        branch.merge(user=self.user, commit=True)
+
+        model = CustomObjectType.objects.get(pk=self.cot.pk).get_model()
+        self.assertEqual(list(model.objects.get(label='linked').sites.all()), [site])
+
+    def test_iterative_merge_sets_multiobject_field_added_in_branch(self):
+        self._assert_multiobject_field_added_in_branch_is_merged('iterative', edit_field=True)
+
+    def test_squash_merge_sets_multiobject_field_added_in_branch(self):
+        self._assert_multiobject_field_added_in_branch_is_merged('squash', edit_field=False)
+
+    def test_squash_merge_sets_multiobject_field_added_in_branch_and_edited(self):
+        self._assert_multiobject_field_added_in_branch_is_merged('squash', edit_field=True)
 
     def test_resolve_field_aliases_with_current_names_runs_no_queries(self):
         model = CustomObjectType.objects.get(pk=self.cot.pk).get_model()

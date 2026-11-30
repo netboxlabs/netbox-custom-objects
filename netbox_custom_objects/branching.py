@@ -266,7 +266,10 @@ def add_custom_object_dependencies(sender, collapsed_changes, **kwargs):
                     cc.depends_on.add(ref)
                     creates_map[ref].depended_by.add(cc.key)
         elif action == 'create':
-            for ref in collect_refs(cc.postchange_data):
+            post_refs = collect_refs(cc.postchange_data) | _created_field_refs(
+                cc.postchange_data, model_label, created_fields_by_column
+            )
+            for ref in post_refs:
                 if ref != cc.key and ref in creates_map:
                     cc.depends_on.add(ref)
                     creates_map[ref].depended_by.add(cc.key)
