@@ -3339,15 +3339,19 @@ class CustomObjectType(NetBoxModel):
         re-registering it mid-cleanup.
 
         With ``branch_id``, only entries built for that branch context are removed,
-        whichever generation they are, so main's classes stay registered.
+        whichever generation they are, so main's classes stay registered.  The reverse
+        accessors the model's object fields installed in that context are removed too.
         """
         names = [m.__name__ for m in (model, *getattr(model, '_through_models', []))]
         with cls._global_lock:
             cls._unregister_model_names(names, branch_id=branch_id)
+            cot_id = model.custom_object_type_id
             if branch_id is None:
-                cot_id = model.custom_object_type_id
-                accessors = cls._reverse_accessor_cache.pop(cot_id, set()) | _reverse_accessors(model)
-                _retract_reverse_accessors(cot_id, accessors)
+                cache, key = cls._reverse_accessor_cache, cot_id
+            else:
+                cache, key = cls._branch_reverse_accessor_cache, (cot_id, branch_id)
+            accessors = cache.pop(key, set()) | _reverse_accessors(model)
+            _retract_reverse_accessors(cot_id, accessors, branch_id=branch_id)
 
     @classmethod
     def _unregister_model_names(cls, names, branch_id=None, main_only=False):

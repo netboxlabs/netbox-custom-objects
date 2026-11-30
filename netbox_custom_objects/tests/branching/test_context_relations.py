@@ -107,6 +107,15 @@ class ObjectFieldBranchContextTestCase(BranchingTestBase, _TestBase):
         service_model, product_model = self._models(self.services, self.products)
         self.assertIs(product_model.objects.get(name='prod-1').services.model, service_model)
 
+    def test_type_delete_in_branch_removes_accessor(self):
+        self._check_main_and_branch(self.products, self.services)
+        with activate_branch(self.branch), event_tracking(_make_request(self.user)):
+            CustomObjectType.objects.get(pk=self.services.pk).delete()
+            (product_model,) = self._models(self.products)
+            self.assertFalse(hasattr(product_model, 'services'))
+        service_model, product_model = self._models(self.services, self.products)
+        self.assertIs(product_model.objects.get(name='prod-1').services.model, service_model)
+
     def test_out_of_date_target_class_is_not_used(self):
         with activate_branch(self.branch):
             (stale_product_model,) = self._models(self.products)
