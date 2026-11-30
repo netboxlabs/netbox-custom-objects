@@ -281,3 +281,71 @@ class DeleteThroughRowsInBranchTestCase(BranchingTestBase, _TestBase):
             model.objects.get(pk=self.holder.pk).delete()
 
         self.assertEqual(self._rows_in(self.main_schema, field.through_table_name), 1)
+
+    def _rename_field_in_branch(self, field, name):
+        branch, request = self._in_branch()
+        with branch, request:
+            field = CustomObjectTypeField.objects.get(pk=field.pk)
+            field.name = name
+            field.save()
+        return field
+
+    def _site_rows_in(self, schema, table):
+        return self._rows_in(schema, table, column='target_id', pk=self.site.pk)
+
+    def test_target_deleted_in_branch_after_field_renamed_keeps_main_rows(self):
+        with event_tracking(_make_request(self.user)):
+            field = self._add_sites_field()
+        self._provision_branch()
+        renamed = self._rename_field_in_branch(field, 'hosts')
+
+        # With a request, core's change logging removes the Site from the field through main's
+        # class, which still uses the old table name.
+        branch, request = self._in_branch()
+        with branch, request:
+            Site.objects.get(pk=self.site.pk).delete()
+
+        self.assertEqual(self._site_rows_in(self.branch.schema_name, renamed.through_table_name), 0)
+        self.assertEqual(self._site_rows_in(self.main_schema, field.through_table_name), 1)
+
+    def test_target_deleted_in_branch_after_field_renamed_without_request_keeps_main_rows(self):
+        with event_tracking(_make_request(self.user)):
+            field = self._add_sites_field()
+        self._provision_branch()
+        renamed = self._rename_field_in_branch(field, 'hosts')
+
+        with activate_branch(self.branch):
+            Site.objects.get(pk=self.site.pk).delete()
+
+        self.assertEqual(self._site_rows_in(self.branch.schema_name, renamed.through_table_name), 0)
+        self.assertEqual(self._site_rows_in(self.main_schema, field.through_table_name), 1)
+
+    def test_field_renamed_back_in_branch(self):
+        with event_tracking(_make_request(self.user)):
+            field = self._add_sites_field()
+        self._provision_branch()
+        self._rename_field_in_branch(field, 'hosts')
+        self._rename_field_in_branch(field, 'sites')
+
+        self.assertEqual(self._site_rows_in(self.branch.schema_name, field.through_table_name), 1)
+        branch, request = self._in_branch()
+        with branch, request:
+            self.assertEqual(list(self._model().objects.get(pk=self.holder.pk).sites.all()), [self.site])
+
+    def test_field_deleted_in_branch_after_rename_keeps_main_rows(self):
+        with event_tracking(_make_request(self.user)):
+            field = self._add_sites_field()
+        self._provision_branch()
+        renamed = self._rename_field_in_branch(field, 'hosts')
+        branch, request = self._in_branch()
+        with branch, request:
+            CustomObjectTypeField.objects.get(pk=field.pk).delete()
+
+        with main_conn.cursor() as cursor:
+            cursor.execute(
+                'SELECT count(*) FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace '
+                'WHERE n.nspname = %s AND c.relname IN (%s, %s)',
+                [self.branch.schema_name, field.through_table_name, renamed.through_table_name],
+            )
+            self.assertEqual(cursor.fetchone()[0], 0)
+        self.assertEqual(self._site_rows_in(self.main_schema, field.through_table_name), 1)

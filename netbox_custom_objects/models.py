@@ -243,6 +243,52 @@ def _own_table_names(conn):
         return {row[0] for row in cursor.fetchall()}
 
 
+def _qualified_name(conn, cursor, name):
+    """*name* qualified with *conn*'s current schema, so a statement can't reach main's schema."""
+    cursor.execute('SELECT current_schema()')
+    return f'{conn.ops.quote_name(cursor.fetchone()[0])}.{conn.ops.quote_name(name)}'
+
+
+def _alias_old_through(conn, old_through, new_through):
+    """In a branch, alias a renamed through table under its old name.
+
+    Only main's classes are registered in apps.all_models, so the relations Django follows
+    from other models (e.g. core's change logging removing a deleted Site from the field)
+    still use the old table name.  Without a copy in the branch's schema, the search path
+    resolves that name to main's table.  A view under the old name, which PostgreSQL lets
+    rows be deleted through, keeps those queries on the branch's own rows.
+    """
+    if conn.alias == DEFAULT_DB_ALIAS:
+        return
+    with conn.cursor() as cursor:
+        old = _qualified_name(conn, cursor, old_through)
+        new = _qualified_name(conn, cursor, new_through)
+        cursor.execute(f'CREATE VIEW {old} AS SELECT * FROM {new}')
+
+
+def _drop_through_aliases(conn, table_name):
+    """Drop the aliases ``_alias_old_through()`` made in *conn*'s schema that read from, or are
+    named, *table_name*, so the table can be dropped, or created or renamed to that name.
+    """
+    if conn.alias == DEFAULT_DB_ALIAS:
+        return
+    with conn.cursor() as cursor:
+        cursor.execute(
+            """
+            SELECT DISTINCT v.relname FROM pg_catalog.pg_depend d
+            JOIN pg_catalog.pg_rewrite r ON r.oid = d.objid
+            JOIN pg_catalog.pg_class v ON v.oid = r.ev_class AND v.relkind = 'v'
+            JOIN pg_catalog.pg_class t ON t.oid = d.refobjid AND t.relnamespace = v.relnamespace
+            WHERE t.relname = %s AND v.relnamespace = to_regnamespace(current_schema())
+            UNION
+            SELECT viewname FROM pg_catalog.pg_views WHERE schemaname = current_schema() AND viewname = %s
+            """,
+            [table_name, table_name],
+        )
+        for (view_name,) in cursor.fetchall():
+            cursor.execute(f'DROP VIEW {_qualified_name(conn, cursor, view_name)}')
+
+
 def delete_branch_through_rows(objects, conn):
     """Delete the through rows of the custom objects in *objects* from *conn*'s own tables.
 
@@ -729,10 +775,11 @@ def _schema_remove_field(fi, model, schema_editor, schema_conn=None, existing_ta
     """
     if fi.type == CustomFieldTypeChoices.TYPE_MULTIOBJECT:
         through_table = fi.through_table_name
+        conn = schema_conn if schema_conn is not None else connection
         if existing_tables is None:
-            conn = schema_conn if schema_conn is not None else connection
             existing_tables = _own_table_names(conn)
         if through_table in existing_tables:
+            _drop_through_aliases(conn, through_table)
             through_meta = type(
                 'Meta',
                 (),
@@ -905,6 +952,8 @@ def _rename_or_create_m2m_through(old_fi, new_fi, new_mf, model, schema_editor, 
     if tables is None:
         tables = _own_table_names(schema_conn)
 
+    # E.g. renaming a field back: an alias may hold the new name.
+    _drop_through_aliases(schema_conn, new_through)
     if old_through in tables:
         old_through_meta = type(
             'Meta',
@@ -939,6 +988,7 @@ def _rename_or_create_m2m_through(old_fi, new_fi, new_mf, model, schema_editor, 
             # generate_model() registered the temp class in apps.all_models;
             # drop it so repeated renames don't leak entries.
             apps.all_models.get(APP_LABEL, {}).pop(temp_name.lower(), None)
+        _alias_old_through(schema_conn, old_through, new_through)
     else:
         # Old through table absent — create the new one from scratch
         ft = FIELD_TYPE_CLASS[new_fi.type]()
