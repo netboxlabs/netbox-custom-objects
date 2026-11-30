@@ -205,24 +205,163 @@ class UniquenessConstraintTestError(Exception):
     pass
 
 
+def _own_schemas_sql(conn):
+    """SQL condition on ``schemaname`` matching *conn*'s own schemas.
+
+    For a branch's connection, only the branch's schema counts: its search_path
+    falls through to main, so ``introspection.table_names()`` would report main's
+    tables and an unqualified DROP or DELETE would then change main.  Main's own
+    tables are the ones its search path finds; ``current_schema()`` isn't enough
+    there, as it names a schema called after the database user if one exists.
+    """
+    if conn.alias == DEFAULT_DB_ALIAS:
+        return 'schemaname = ANY(current_schemas(false))'
+    return 'schemaname = current_schema()'
+
+
 def _table_exists(table_name, conn=None):
-    """Return True if *table_name* exists in *conn*'s own schema.
+    """Return True if *table_name* exists in *conn*'s own schema; see ``_own_schemas_sql()``.
 
     Defaults to the global ``connection`` (main schema).  When the caller is
     operating inside a branch context, pass the branch's connection so the
-    lookup runs against the active branch's PostgreSQL schema.  Only that
-    schema counts: a branch connection's search_path falls through to main, so
-    ``introspection.table_names()`` would report main's table and an unqualified
-    DROP would then remove it.
+    lookup runs against the active branch's PostgreSQL schema.
     """
     if conn is None:
         conn = connection
     with conn.cursor() as cursor:
         cursor.execute(
-            'SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_tables WHERE schemaname = current_schema() AND tablename = %s)',
+            f'SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_tables WHERE {_own_schemas_sql(conn)} AND tablename = %s)',
             [table_name],
         )
         return cursor.fetchone()[0]
+
+
+def _own_table_names(conn):
+    """The names of the tables in *conn*'s own schema; see ``_own_schemas_sql()``."""
+    with conn.cursor() as cursor:
+        cursor.execute(f'SELECT tablename FROM pg_catalog.pg_tables WHERE {_own_schemas_sql(conn)}')
+        return {row[0] for row in cursor.fetchall()}
+
+
+def _qualified_name(conn, cursor, name):
+    """*name* qualified with *conn*'s current schema, so a statement can't reach main's schema."""
+    cursor.execute('SELECT current_schema()')
+    return f'{conn.ops.quote_name(cursor.fetchone()[0])}.{conn.ops.quote_name(name)}'
+
+
+def _alias_old_through(conn, old_through, new_through):
+    """In a branch, alias a renamed through table under its old name.
+
+    Only main's classes are registered in apps.all_models, so the relations Django follows
+    from other models (e.g. core's change logging removing a deleted Site from the field)
+    still use the old table name.  Without a copy in the branch's schema, the search path
+    resolves that name to main's table.  A view under the old name, which PostgreSQL lets
+    rows be deleted through, keeps those queries on the branch's own rows.
+
+    PostgreSQL won't change the type of a column a view reads, so a migration that alters
+    through table columns must drop these views first in branch schemas.
+    """
+    if conn.alias == DEFAULT_DB_ALIAS:
+        return
+    with conn.cursor() as cursor:
+        old = _qualified_name(conn, cursor, old_through)
+        new = _qualified_name(conn, cursor, new_through)
+        cursor.execute(f'CREATE VIEW {old} AS SELECT * FROM {new}')
+
+
+def _shadow_dropped_through(conn, table_names):
+    """In a branch, leave an empty view under each of *table_names*, through tables just dropped.
+
+    As in ``_alias_old_through()``, main's classes may still use those names, and without
+    them in the branch's schema the search path resolves them to main's tables.  The views
+    have no rows, so those queries find nothing to change.
+    """
+    if conn.alias == DEFAULT_DB_ALIAS:
+        return
+    with conn.cursor() as cursor:
+        for table_name in table_names:
+            cursor.execute(
+                f'CREATE VIEW {_qualified_name(conn, cursor, table_name)} AS '
+                'SELECT NULL::bigint AS id, NULL::bigint AS source_id, NULL::bigint AS target_id WHERE false'
+            )
+
+
+def _drop_through_view(conn, name):
+    """In a branch, drop a view made by ``_alias_old_through()`` or ``_shadow_dropped_through()``
+    under *name*, so a through table can be created or renamed to that name.
+    """
+    if conn.alias == DEFAULT_DB_ALIAS:
+        return
+    with conn.cursor() as cursor:
+        cursor.execute(
+            'SELECT 1 FROM pg_catalog.pg_views WHERE schemaname = current_schema() AND viewname = %s', [name]
+        )
+        if cursor.fetchone():
+            cursor.execute(f'DROP VIEW {_qualified_name(conn, cursor, name)}')
+
+
+def _drop_through_aliases(conn, table_name):
+    """In a branch, drop the views ``_alias_old_through()`` made over *table_name*, so it can be
+    dropped.  Returns their names.
+    """
+    if conn.alias == DEFAULT_DB_ALIAS:
+        return []
+    with conn.cursor() as cursor:
+        cursor.execute(
+            """
+            SELECT DISTINCT v.relname FROM pg_catalog.pg_depend d
+            JOIN pg_catalog.pg_rewrite r ON r.oid = d.objid
+            JOIN pg_catalog.pg_class v ON v.oid = r.ev_class AND v.relkind = 'v'
+            JOIN pg_catalog.pg_class t ON t.oid = d.refobjid AND t.relnamespace = v.relnamespace
+            WHERE t.relname = %s AND v.relnamespace = to_regnamespace(current_schema())
+            """,
+            [table_name],
+        )
+        names = [row[0] for row in cursor.fetchall()]
+        for name in names:
+            cursor.execute(f'DROP VIEW {_qualified_name(conn, cursor, name)}')
+    return names
+
+
+def delete_branch_through_rows(objects, conn):
+    """Delete the through rows of the custom objects in *objects* from *conn*'s own tables.
+
+    *objects* maps each custom object model to the ids of its objects being deleted.  In a
+    branch, the deletion collector skips through models (see ``utilities._related_objects()``):
+    Django finds them from apps.all_models, which holds main's throughs, so it would miss the
+    tables of fields added in the branch and, through the search path, reach main's tables
+    where the branch has no copy.  The rows are deleted by id instead; see
+    ``utilities._BranchThroughRows`` for when.
+    """
+    own_tables = _own_table_names(conn)
+    with conn.cursor() as cursor:
+        for model, pks in objects.items():
+            cot_id = model.custom_object_type_id
+            fields = (
+                CustomObjectTypeField.objects.using(conn.alias)
+                .filter(type=CustomFieldTypeChoices.TYPE_MULTIOBJECT)
+                .filter(
+                    Q(custom_object_type_id=cot_id)
+                    | Q(
+                        is_polymorphic=False,
+                        related_object_type__app_label=APP_LABEL,
+                        related_object_type__model=model._meta.model_name,
+                    )
+                )
+            )
+            for field in fields.select_related('related_object_type'):
+                if field.through_table_name not in own_tables:
+                    continue
+                columns = []
+                if field.custom_object_type_id == cot_id:
+                    columns.append('source_id')
+                if not field.is_polymorphic and field.related_object_type.model == model._meta.model_name:
+                    columns.append('target_id')
+                for column in columns:
+                    cursor.execute(
+                        f'DELETE FROM {conn.ops.quote_name(field.through_table_name)} WHERE {column} = ANY(%s)',
+                        [list(pks)],
+                    )
 
 
 USER_TABLE_DATABASE_NAME_PREFIX = 'custom_objects_'
@@ -674,11 +813,11 @@ def _schema_remove_field(fi, model, schema_editor, schema_conn=None, existing_ta
     """
     if fi.type == CustomFieldTypeChoices.TYPE_MULTIOBJECT:
         through_table = fi.through_table_name
+        conn = schema_conn if schema_conn is not None else connection
         if existing_tables is None:
-            conn = schema_conn if schema_conn is not None else connection
-            with conn.cursor() as cursor:
-                existing_tables = set(conn.introspection.table_names(cursor))
+            existing_tables = _own_table_names(conn)
         if through_table in existing_tables:
+            aliases = _drop_through_aliases(conn, through_table)
             through_meta = type(
                 'Meta',
                 (),
@@ -696,6 +835,7 @@ def _schema_remove_field(fi, model, schema_editor, schema_conn=None, existing_ta
                 # ModelBase.__new__ registered the temp class in apps.all_models;
                 # drop it so repeated remove/re-add cycles don't leak entries.
                 apps.all_models.get(APP_LABEL, {}).pop(temp_name.lower(), None)
+            _shadow_dropped_through(conn, [through_table, *aliases])
         # M2M has no column on the parent table — nothing further to remove.
         return
 
@@ -849,9 +989,10 @@ def _rename_or_create_m2m_through(old_fi, new_fi, new_mf, model, schema_editor, 
 
     tables = existing_tables
     if tables is None:
-        with schema_conn.cursor() as cursor:
-            tables = schema_conn.introspection.table_names(cursor)
+        tables = _own_table_names(schema_conn)
 
+    # E.g. renaming a field back: a view may hold the new name.
+    _drop_through_view(schema_conn, new_through)
     if old_through in tables:
         old_through_meta = type(
             'Meta',
@@ -886,6 +1027,7 @@ def _rename_or_create_m2m_through(old_fi, new_fi, new_mf, model, schema_editor, 
             # generate_model() registered the temp class in apps.all_models;
             # drop it so repeated renames don't leak entries.
             apps.all_models.get(APP_LABEL, {}).pop(temp_name.lower(), None)
+        _alias_old_through(schema_conn, old_through, new_through)
     else:
         # Old through table absent — create the new one from scratch
         ft = FIELD_TYPE_CLASS[new_fi.type]()
@@ -1577,6 +1719,9 @@ class CustomObject(
         super().refresh_from_db(*args, **kwargs)
 
     def delete(self, *args, **kwargs):
+        # In a branch, the collector deletes the through rows with ``delete_branch_through_rows()``.
+        if _get_schema_connection() is not connection:
+            return super().delete(*args, **kwargs)
         # Two prep steps before super() so the deletion collector doesn't
         # raise traversing reverse FKs from through models:
         #   1. Realign each through's ``source`` FK to ``type(self)`` —
@@ -1586,11 +1731,10 @@ class CustomObject(
         #      (squash revert drops field-CREATEs before CO-CREATEs, so the
         #      CO's collector hits ``relation does not exist`` otherwise).
         cls = type(self)
-        prefix = f'through_{cls._meta.db_table}'
+        # The trailing underscore keeps type 21 from matching type 212's throughs.
+        prefix = f'through_{cls._meta.db_table}_'
         registry = apps.all_models.get(APP_LABEL, {})
-        # Branch contexts may have through tables only in the branch schema, so
-        # introspect via the active schema's connection, not the main one.
-        existing_tables = _get_schema_connection().introspection.table_names()
+        existing_tables = connection.introspection.table_names()
         hidden = {}
         for name, through in list(registry.items()):
             if not name.startswith(prefix):

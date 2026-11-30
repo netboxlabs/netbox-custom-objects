@@ -2010,11 +2010,15 @@ class MultiObjectFieldType(FieldType):
         field.remote_field.model = to_model
         field.remote_field.field_name = to_model._meta.pk.name
 
+        from netbox_custom_objects.models import _drop_through_view, _table_exists
+
         with connection.schema_editor() as schema_editor:
             table_name = through._meta.db_table
+            _drop_through_view(connection, table_name)
             with connection.cursor() as cursor:
-                tables = connection.introspection.table_names(cursor)
-                if table_name not in tables:
+                # Only the schema's own tables count: a branch's search path falls through
+                # to main's table, and the branch needs its own.
+                if not _table_exists(table_name, connection):
                     schema_editor.create_model(through)
                     # Add the target FK as DEFERRABLE INITIALLY DEFERRED.
                     # get_through_model uses db_constraint=False so Django
@@ -2107,7 +2111,7 @@ class MultiObjectFieldType(FieldType):
         ``with connection.schema_editor()`` here would flush deferred SQL
         prematurely on PostgreSQL.
         """
-        from netbox_custom_objects.models import CustomObjectType, _table_exists
+        from netbox_custom_objects.models import CustomObjectType, _drop_through_view, _table_exists
 
         source_model_string = f'{APP_LABEL}.{model.__name__}'
 
@@ -2149,6 +2153,7 @@ class MultiObjectFieldType(FieldType):
         # idempotency guard diverge from where create_model() actually writes.
         # Only the schema's own tables count: a branch's search path falls through to
         # main's table, and the branch needs its own.
+        _drop_through_view(schema_editor.connection, through._meta.db_table)
         if not _table_exists(through._meta.db_table, schema_editor.connection):
             schema_editor.create_model(through)
 
