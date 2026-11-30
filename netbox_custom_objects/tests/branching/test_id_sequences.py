@@ -54,6 +54,22 @@ class ReplayedTableIdSequenceTestCase(BranchingTestBase, _TestBase):
     def test_type_created_in_branch_squash_merge(self):
         self._merge_type_created_in_branch('squash')
 
+    def test_squash_merge_skips_ids_of_objects_deleted_in_branch(self):
+        branch = _provision_branch('Branch squash deletes', 'squash', self.user)
+        with activate_branch(branch), event_tracking(_make_request(self.user)):
+            cot = _create_type('widget')
+            model = cot.get_model()
+            objects = [model.objects.create(name=f'widget-{i}') for i in range(5)]
+            ids = [obj.pk for obj in objects]
+            for obj in objects[3:]:
+                obj.delete()
+        branch.merge(user=self.user, commit=True)
+
+        # Squash doesn't replay the deleted objects, but main doesn't reuse their ids.
+        with event_tracking(self.request):
+            new = _model(cot).objects.create(name='widget-main')
+        self.assertGreater(new.pk, max(ids))
+
     def test_type_created_in_main_synced_into_branch(self):
         branch = _provision_branch('Branch', 'iterative', self.user)
         with event_tracking(self.request):

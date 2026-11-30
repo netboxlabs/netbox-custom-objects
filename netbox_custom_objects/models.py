@@ -290,6 +290,31 @@ def _share_main_id_sequence(conn, table_name):
         cursor.execute(f'ALTER TABLE {table} ALTER COLUMN id SET DEFAULT nextval(%s)', [sequence])
 
 
+def _continue_branch_id_sequence(conn, table_name):
+    """In main, while a branch merges, continue a table just created from the branch table's sequence.
+
+    The branch's sequence is past every id the branch handed out, including those of objects
+    it deleted again, which a squash merge doesn't replay.  Main then doesn't reuse them, so
+    the branch's change records for those ids don't show up in a new object's history.
+    """
+    if conn.alias != DEFAULT_DB_ALIAS or not is_branching_enabled():
+        return
+    from netbox_custom_objects.branching import applying_branch
+
+    branch = applying_branch()
+    if branch is None:
+        return
+    branch_table = f'{conn.ops.quote_name(branch.schema_name)}.{conn.ops.quote_name(table_name)}'
+    with conn.cursor() as cursor:
+        cursor.execute(
+            'SELECT setval(seq, last) FROM ('
+            "SELECT pg_get_serial_sequence(%s, 'id')::regclass AS seq, "
+            "pg_sequence_last_value(pg_get_serial_sequence(to_regclass(%s)::text, 'id')::regclass) AS last"
+            ') s WHERE seq IS NOT NULL AND last IS NOT NULL',
+            [table_name, branch_table],
+        )
+
+
 def _advance_id_sequence(conn, table_name, pk):
     """Move *table_name*'s own id sequence past *pk*, the id of a row inserted with it.
 
@@ -3098,6 +3123,7 @@ class CustomObjectType(NetBoxModel):
         with _get_schema_connection().schema_editor() as schema_editor:
             schema_editor.create_model(model)
             _share_main_id_sequence(schema_editor.connection, model._meta.db_table)
+            _continue_branch_id_sequence(schema_editor.connection, model._meta.db_table)
 
         self._store_base_column_snapshot(model)
 
