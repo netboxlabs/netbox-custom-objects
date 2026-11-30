@@ -257,6 +257,9 @@ def _alias_old_through(conn, old_through, new_through):
     still use the old table name.  Without a copy in the branch's schema, the search path
     resolves that name to main's table.  A view under the old name, which PostgreSQL lets
     rows be deleted through, keeps those queries on the branch's own rows.
+
+    PostgreSQL won't change the type of a column a view reads, so a migration that alters
+    through table columns must drop these views first in branch schemas.
     """
     if conn.alias == DEFAULT_DB_ALIAS:
         return
@@ -266,12 +269,43 @@ def _alias_old_through(conn, old_through, new_through):
         cursor.execute(f'CREATE VIEW {old} AS SELECT * FROM {new}')
 
 
-def _drop_through_aliases(conn, table_name):
-    """Drop the aliases ``_alias_old_through()`` made in *conn*'s schema that read from, or are
-    named, *table_name*, so the table can be dropped, or created or renamed to that name.
+def _shadow_dropped_through(conn, table_names):
+    """In a branch, leave an empty view under each of *table_names*, through tables just dropped.
+
+    As in ``_alias_old_through()``, main's classes may still use those names, and without
+    them in the branch's schema the search path resolves them to main's tables.  The views
+    have no rows, so those queries find nothing to change.
     """
     if conn.alias == DEFAULT_DB_ALIAS:
         return
+    with conn.cursor() as cursor:
+        for table_name in table_names:
+            cursor.execute(
+                f'CREATE VIEW {_qualified_name(conn, cursor, table_name)} AS '
+                'SELECT NULL::bigint AS id, NULL::bigint AS source_id, NULL::bigint AS target_id WHERE false'
+            )
+
+
+def _drop_through_view(conn, name):
+    """In a branch, drop a view made by ``_alias_old_through()`` or ``_shadow_dropped_through()``
+    under *name*, so a through table can be created or renamed to that name.
+    """
+    if conn.alias == DEFAULT_DB_ALIAS:
+        return
+    with conn.cursor() as cursor:
+        cursor.execute(
+            'SELECT 1 FROM pg_catalog.pg_views WHERE schemaname = current_schema() AND viewname = %s', [name]
+        )
+        if cursor.fetchone():
+            cursor.execute(f'DROP VIEW {_qualified_name(conn, cursor, name)}')
+
+
+def _drop_through_aliases(conn, table_name):
+    """In a branch, drop the views ``_alias_old_through()`` made over *table_name*, so it can be
+    dropped.  Returns their names.
+    """
+    if conn.alias == DEFAULT_DB_ALIAS:
+        return []
     with conn.cursor() as cursor:
         cursor.execute(
             """
@@ -280,13 +314,13 @@ def _drop_through_aliases(conn, table_name):
             JOIN pg_catalog.pg_class v ON v.oid = r.ev_class AND v.relkind = 'v'
             JOIN pg_catalog.pg_class t ON t.oid = d.refobjid AND t.relnamespace = v.relnamespace
             WHERE t.relname = %s AND v.relnamespace = to_regnamespace(current_schema())
-            UNION
-            SELECT viewname FROM pg_catalog.pg_views WHERE schemaname = current_schema() AND viewname = %s
             """,
-            [table_name, table_name],
+            [table_name],
         )
-        for (view_name,) in cursor.fetchall():
-            cursor.execute(f'DROP VIEW {_qualified_name(conn, cursor, view_name)}')
+        names = [row[0] for row in cursor.fetchall()]
+        for name in names:
+            cursor.execute(f'DROP VIEW {_qualified_name(conn, cursor, name)}')
+    return names
 
 
 def delete_branch_through_rows(objects, conn):
@@ -303,12 +337,16 @@ def delete_branch_through_rows(objects, conn):
     with conn.cursor() as cursor:
         for model, pks in objects.items():
             cot_id = model.custom_object_type_id
-            fields = CustomObjectTypeField.objects.filter(type=CustomFieldTypeChoices.TYPE_MULTIOBJECT).filter(
-                Q(custom_object_type_id=cot_id)
-                | Q(
-                    is_polymorphic=False,
-                    related_object_type__app_label=APP_LABEL,
-                    related_object_type__model=model._meta.model_name,
+            fields = (
+                CustomObjectTypeField.objects.using(conn.alias)
+                .filter(type=CustomFieldTypeChoices.TYPE_MULTIOBJECT)
+                .filter(
+                    Q(custom_object_type_id=cot_id)
+                    | Q(
+                        is_polymorphic=False,
+                        related_object_type__app_label=APP_LABEL,
+                        related_object_type__model=model._meta.model_name,
+                    )
                 )
             )
             for field in fields.select_related('related_object_type'):
@@ -779,7 +817,7 @@ def _schema_remove_field(fi, model, schema_editor, schema_conn=None, existing_ta
         if existing_tables is None:
             existing_tables = _own_table_names(conn)
         if through_table in existing_tables:
-            _drop_through_aliases(conn, through_table)
+            aliases = _drop_through_aliases(conn, through_table)
             through_meta = type(
                 'Meta',
                 (),
@@ -797,6 +835,7 @@ def _schema_remove_field(fi, model, schema_editor, schema_conn=None, existing_ta
                 # ModelBase.__new__ registered the temp class in apps.all_models;
                 # drop it so repeated remove/re-add cycles don't leak entries.
                 apps.all_models.get(APP_LABEL, {}).pop(temp_name.lower(), None)
+            _shadow_dropped_through(conn, [through_table, *aliases])
         # M2M has no column on the parent table — nothing further to remove.
         return
 
@@ -952,8 +991,8 @@ def _rename_or_create_m2m_through(old_fi, new_fi, new_mf, model, schema_editor, 
     if tables is None:
         tables = _own_table_names(schema_conn)
 
-    # E.g. renaming a field back: an alias may hold the new name.
-    _drop_through_aliases(schema_conn, new_through)
+    # E.g. renaming a field back: a view may hold the new name.
+    _drop_through_view(schema_conn, new_through)
     if old_through in tables:
         old_through_meta = type(
             'Meta',

@@ -341,11 +341,59 @@ class DeleteThroughRowsInBranchTestCase(BranchingTestBase, _TestBase):
         with branch, request:
             CustomObjectTypeField.objects.get(pk=field.pk).delete()
 
+        # Both names are left as empty views, so main's class can't reach main's table through them.
         with main_conn.cursor() as cursor:
             cursor.execute(
-                'SELECT count(*) FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace '
+                'SELECT c.relname, c.relkind FROM pg_catalog.pg_class c '
+                'JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace '
                 'WHERE n.nspname = %s AND c.relname IN (%s, %s)',
                 [self.branch.schema_name, field.through_table_name, renamed.through_table_name],
             )
-            self.assertEqual(cursor.fetchone()[0], 0)
+            self.assertEqual(
+                sorted(cursor.fetchall()), sorted([(field.through_table_name, 'v'), (renamed.through_table_name, 'v')])
+            )
+        self.assertEqual(self._site_rows_in(self.main_schema, field.through_table_name), 1)
+
+    def test_target_deleted_in_branch_after_field_deleted_keeps_main_rows(self):
+        with event_tracking(_make_request(self.user)):
+            field = self._add_sites_field()
+        self._provision_branch()
+        branch, request = self._in_branch()
+        with branch, request:
+            CustomObjectTypeField.objects.get(pk=field.pk).delete()
+
+        # With a request, core's change logging removes the Site from main's class's field.
+        branch, request = self._in_branch()
+        with branch, request:
+            Site.objects.get(pk=self.site.pk).delete()
+
+        self.assertEqual(self._site_rows_in(self.main_schema, field.through_table_name), 1)
+
+    def test_target_deleted_in_branch_after_field_renamed_and_deleted_keeps_main_rows(self):
+        with event_tracking(_make_request(self.user)):
+            field = self._add_sites_field()
+        self._provision_branch()
+        self._rename_field_in_branch(field, 'hosts')
+        branch, request = self._in_branch()
+        with branch, request:
+            CustomObjectTypeField.objects.get(pk=field.pk).delete()
+            Site.objects.get(pk=self.site.pk).delete()
+
+        self.assertEqual(self._site_rows_in(self.main_schema, field.through_table_name), 1)
+
+    def test_name_reused_in_branch_after_field_deleted(self):
+        with event_tracking(_make_request(self.user)):
+            field = self._add_sites_field()
+        self._provision_branch()
+        branch, request = self._in_branch()
+        with branch, request:
+            CustomObjectTypeField.objects.get(pk=field.pk).delete()
+            CustomObjectTypeField.objects.create(
+                custom_object_type=self._cot(),
+                name='sites',
+                type='multiobject',
+                related_object_type=ObjectType.objects.get_for_model(Site),
+            )
+            self.assertEqual(list(self._model().objects.get(pk=self.holder.pk).sites.all()), [])
+
         self.assertEqual(self._site_rows_in(self.main_schema, field.through_table_name), 1)
