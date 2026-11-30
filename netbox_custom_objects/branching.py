@@ -189,6 +189,10 @@ def add_custom_object_dependencies(sender, collapsed_changes, **kwargs):
     Walks every collapsed change for a CO model and mirrors squash's four
     edge-direction rules (UPDATE→DELETE, UPDATE→CREATE, CREATE→CREATE,
     DELETE→DELETE) using ``_collect_co_refs`` instead of the FK/GFK walker.
+    An object's CREATE or UPDATE also follows the CREATE of each field added in
+    the same squash that its data sets (``_created_field_refs``).  A field renamed
+    later in the branch matches too, as the rename rewrites the branch's change
+    records to the new name.
 
     The signal's ``operation`` kwarg ('merge' or 'revert') is intentionally
     ignored: these edges express physical "must exist before" relationships,

@@ -383,7 +383,7 @@ class MergeReplayModelReuseTestCase(BranchingTestBase, _TestBase):
     def test_squash_merge_updates_existing_object_with_field_added_in_branch(self):
         self._assert_field_added_in_branch_is_merged_on_existing_object('squash')
 
-    def _assert_multiobject_field_added_in_branch_is_merged(self, strategy, edit_field):
+    def _assert_multiobject_field_added_in_branch_is_merged(self, strategy, edit_field, rename=False):
         site = Site.objects.create(name='Site 1', slug='site-1')
         branch = _provision_branch(f'Replay multiobject {strategy}', strategy, self.user)
         with activate_branch(branch), event_tracking(_make_request(self.user)):
@@ -400,13 +400,16 @@ class MergeReplayModelReuseTestCase(BranchingTestBase, _TestBase):
                 field = CustomObjectTypeField.objects.get(pk=field.pk)
                 field.snapshot()
                 field.label = 'Sites'
+                if rename:
+                    field.name = 'locations'
                 field.save()
         CustomObjectType.objects.get(pk=self.cot.pk).get_model()
 
         branch.merge(user=self.user, commit=True)
 
         model = CustomObjectType.objects.get(pk=self.cot.pk).get_model()
-        self.assertEqual(list(model.objects.get(label='linked').sites.all()), [site])
+        linked = model.objects.get(label='linked')
+        self.assertEqual(list(getattr(linked, 'locations' if rename else 'sites').all()), [site])
 
     def test_iterative_merge_sets_multiobject_field_added_in_branch(self):
         self._assert_multiobject_field_added_in_branch_is_merged('iterative', edit_field=True)
@@ -416,6 +419,9 @@ class MergeReplayModelReuseTestCase(BranchingTestBase, _TestBase):
 
     def test_squash_merge_sets_multiobject_field_added_in_branch_and_edited(self):
         self._assert_multiobject_field_added_in_branch_is_merged('squash', edit_field=True)
+
+    def test_squash_merge_sets_multiobject_field_added_in_branch_and_renamed(self):
+        self._assert_multiobject_field_added_in_branch_is_merged('squash', edit_field=True, rename=True)
 
     def test_resolve_field_aliases_with_current_names_runs_no_queries(self):
         model = CustomObjectType.objects.get(pk=self.cot.pk).get_model()
