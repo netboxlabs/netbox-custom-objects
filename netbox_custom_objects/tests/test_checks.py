@@ -1,23 +1,25 @@
 """
-Tests for the conditional netbox-branching version system check
-(``netbox_custom_objects.checks.check_branching_compatibility``).
+Tests for the plugin's system checks (``netbox_custom_objects.checks``).
 
-The check is pure version-comparison logic gated on whether netbox-branching
-is installed, so every branch is exercised by mocking its three inputs:
-``apps.is_installed``, ``settings.RELEASE``, and the importlib.metadata
-``version`` lookup.  No database is required, hence ``SimpleTestCase``.
+Most checks are pure logic, so their tests mock the inputs and use ``SimpleTestCase``.
+The reserved field name check reads the database and uses ``TestCase``.
 """
 
 import unittest
 from importlib.metadata import PackageNotFoundError
+from io import StringIO
 from types import SimpleNamespace
 from unittest.mock import patch
 
 from django.conf import settings
-from django.test import SimpleTestCase, override_settings
+from django.core.management import call_command
+from django.db import DEFAULT_DB_ALIAS, connections
+from django.test import SimpleTestCase, TestCase, override_settings
 
 from netbox_custom_objects import checks
 from netbox_custom_objects.utilities import is_branching_enabled
+
+from .base import CustomObjectsTestCase
 
 
 def _run(*, branching_installed=True, netbox_version='4.6.2', branching_version='1.0.4'):
@@ -127,3 +129,32 @@ class CheckExemptSchemaModelsTestCase(SimpleTestCase):
             errors = checks.check_exempt_schema_models(app_configs=None)
         self.assertEqual(_ids(errors), {'netbox_custom_objects.W004'})
         self.assertIn(', '.join(models), errors[0].msg)
+
+
+class CheckReservedFieldNamesTestCase(CustomObjectsTestCase, TestCase):
+    @classmethod
+    def setUpTestData(cls):
+        cot = cls.create_custom_object_type(name='legacy', slug='legacy')
+        # Simulate a field created before the name was reserved
+        cls.create_custom_object_type_field(cot, name='url', type='url')
+        cls.create_custom_object_type_field(cot, name='website', type='url')
+
+    def test_reserved_name_warns(self):
+        warnings = checks.check_reserved_field_names(app_configs=None, databases=[DEFAULT_DB_ALIAS])
+        self.assertEqual(len(warnings), 1)
+        self.assertEqual(warnings[0].id, 'netbox_custom_objects.W005')
+        self.assertIn('"legacy"', warnings[0].msg)
+        self.assertIn('"url"', warnings[0].msg)
+
+    def test_runs_only_with_a_database(self):
+        """Only commands that select a database report reserved field names."""
+        with_database, without_database = StringIO(), StringIO()
+        call_command('check', databases=[DEFAULT_DB_ALIAS], stdout=StringIO(), stderr=with_database)
+        call_command('check', stdout=StringIO(), stderr=without_database)
+        self.assertIn('netbox_custom_objects.W005', with_database.getvalue())
+        self.assertNotIn('netbox_custom_objects.W005', without_database.getvalue())
+
+    def test_missing_table_is_noop(self):
+        """A fresh install's migrate runs the checks before it creates the tables."""
+        with patch.object(connections[DEFAULT_DB_ALIAS].introspection, 'table_names', return_value=[]):
+            self.assertEqual(checks.check_reserved_field_names(app_configs=None, databases=[DEFAULT_DB_ALIAS]), [])

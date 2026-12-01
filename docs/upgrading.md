@@ -44,3 +44,11 @@ The `upgrade_custom_objects` management command runs the same check on demand:
 ```
 
 It adds new columns that allow empty values or have a default. A new column that needs a value and has no default, or a column that a release removed, is reported but never changed automatically.
+
+## Reserved Field Names
+
+A release can reserve a name that an existing field already uses. The field keeps its name, data and settings, and stays editable, but its name may conflict with a built-in attribute or query parameter. For example, a URL field named `url` replaces each object's REST API link, which API clients such as pynetbox rely on.
+
+`./manage.py migrate` lists such fields as `netbox_custom_objects.W005` warnings, and `./manage.py check --database default` lists them on demand.
+
+To rename such a field, use its edit form or the REST API. Renaming keeps the field's values, including a URL field's link titles. Then update anything that uses the old name, such as API clients, scripts, display expressions and portable schema documents. A polymorphic field can't be renamed.

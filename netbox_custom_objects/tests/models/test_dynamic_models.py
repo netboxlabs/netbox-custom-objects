@@ -100,7 +100,7 @@ class CustomObjectTestCase(CustomObjectsTestCase, TestCase):
 
         cls.create_custom_object_type_field(
             cls.custom_object_type,
-            name='url',
+            name='website_url',
             label='URL',
             type='url',
         )
@@ -230,7 +230,7 @@ class CustomObjectTestCase(CustomObjectsTestCase, TestCase):
             is_active=True,
             created_on=now,
             created_at=now,
-            url='http://example.com',
+            website_url='http://example.com',
             data={'foo': 'bar'},
             country='US',
             countries=['US', 'AU'],
@@ -253,7 +253,7 @@ class CustomObjectTestCase(CustomObjectsTestCase, TestCase):
         self.assertEqual(instance.is_active, True)
         self.assertEqual(instance.created_on.date(), now.date())
         self.assertEqual(instance.created_at, now)
-        self.assertEqual(instance.url, 'http://example.com')
+        self.assertEqual(instance.website_url, 'http://example.com')
         self.assertEqual(instance.data, {'foo': 'bar'})
         self.assertEqual(instance.country, 'US')
         self.assertEqual(instance.countries, ['US', 'AU'])
