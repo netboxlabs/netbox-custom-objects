@@ -6,11 +6,14 @@ An object field must target its own context's class, or querying or assigning it
 instance of that class fails Django's isinstance checks.
 """
 
+from unittest import mock
+
 from django.db import transaction
 from django.utils import timezone
 
 from core.models import ObjectType
 from dcim.models import Site
+from netbox_custom_objects import models as models_module
 from netbox_custom_objects.models import CustomObjectType, CustomObjectTypeField
 
 from .base import HAS_BRANCHING, BranchingTestBase, _make_request, _provision_branch, _TestBase
@@ -295,6 +298,44 @@ class MultiObjectFieldBranchContextTestCase(BranchingTestBase, _TestBase):
         # Main doesn't have the field.
         _service_model, product_model = self._check()
         self.assertFalse(hasattr(product_model, 'extra_for'))
+
+    def test_mutually_related_types_built_once_in_branch(self):
+        with activate_branch(self.branch), event_tracking(_make_request(self.user)):
+            CustomObjectTypeField.objects.create(
+                custom_object_type=self.products,
+                name='featured',
+                type='object',
+                related_object_type=self.services.object_type,
+                related_name='featured_on',
+            )
+            service_model, product_model = self._models(self.services, self.products)
+            product = product_model.objects.get(name='prod-1')
+            product.featured = service_model.objects.get(name='svc-1')
+            product.save()
+
+            for order in ((self.services, self.products), (self.products, self.services)):
+                with self.subTest(first=order[0].slug):
+                    # As in a worker after both types changed: nothing cached, registered classes out of date.
+                    CustomObjectType.objects.filter(pk__in=[self.services.pk, self.products.pk]).update(
+                        cache_timestamp=timezone.now()
+                    )
+                    CustomObjectType.clear_model_cache()
+                    with mock.patch(
+                        'netbox_custom_objects.models.generate_model', wraps=models_module.generate_model
+                    ) as generate:
+                        self._models(*order)
+                        service_model, product_model = self._models(self.services, self.products)
+                    built = [call.args[0] for call in generate.call_args_list]
+                    self.assertCountEqual(built, [service_model.__name__, product_model.__name__])
+
+                    self.assertIs(service_model._meta.get_field('bundled').related_model, product_model)
+                    self.assertIs(product_model._meta.get_field('featured').related_model, service_model)
+                    product = product_model.objects.get(name='prod-1')
+                    self.assertIs(product.featured.__class__, service_model)
+                    self._check(expected=('svc-1', 'svc-2'))
+                    featured_on = service_model.objects.get(name='svc-1').featured_on.all()
+                    self.assertIs(featured_on.model, product_model)
+                    self.assertEqual([p.name for p in featured_on], ['prod-1'])
 
     def test_field_to_core_model_added_in_branch(self):
         with activate_branch(self.branch), event_tracking(_make_request(self.user)):

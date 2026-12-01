@@ -213,16 +213,15 @@ class LazyForeignKey(ForeignKey):
 
 
 def resolve_context_target(model, to_model_name):
-    """The class of the target *to_model_name* for the branch context *model* was built for.
+    """
+    Resolve a relation's target model, preferring the source model's branch context.
 
-    Main and each branch build their own class for a type, but the app registry holds only
-    one, normally main's.  Prefer the context's own cached class, so an instance of the target
-    the context builds passes a relation's isinstance checks.  Returns None if the target
-    isn't registered yet.
+    Fall back to the registered model if no current cached model exists.
+    Return None if the target cannot be resolved.
     """
     from django.apps import apps as django_apps
 
-    from netbox_custom_objects.models import CustomObjectType
+    from netbox_custom_objects.models import CustomObjectType, _registration_rolled_back, model_in_generation
 
     _app_label, model_name = to_model_name.rsplit('.', 1)
     cot_id_str = extract_cot_id_from_model_name(model_name.lower())
@@ -236,6 +235,10 @@ def resolve_context_target(model, to_model_name):
         # Self-referential: the class being built, which isn't cached or registered yet.
         return model
     if cot_id is not None:
+        # A class get_model() is building in this context, e.g. for a type that relates back
+        # to the one being built.
+        if (in_generation := model_in_generation(cot_id, branch_id)) is not None:
+            return in_generation
         try:
             current_timestamp = _current_cache_timestamp(cot_id)
         except (OperationalError, ProgrammingError):
@@ -250,30 +253,25 @@ def resolve_context_target(model, to_model_name):
     except LookupError:
         return None
 
-    # For cross-COT relations, also seed _model_cache with this class and the
-    # DB-current cache_timestamp.  This ensures that a later call to
-    # cot.get_model() returns the SAME Python class via a cache hit, which
-    # is required for Django's isinstance check in ForeignKey.__set__.
-    # Without this, get_model() would miss the cache and generate a new
-    # class object — logically identical but a different Python object —
-    # causing the isinstance check to fail.
-    #
-    # We intentionally use the class already registered in apps.all_models
-    # rather than generating a new one, so that reverse accessors (e.g.
-    # `certificates`) that were wired to this class by Django's lazy
-    # callback remain accessible on instances of the same class.
-    #
-    # Only a class built for this context is seeded.  Another context's class
-    # would lack this context's fields; until this context builds its own, the
-    # relation keeps the registered class, and get_model() repoints it once it does.
+    if cot_id is None or current_timestamp is None:
+        return actual_model
+    # Preserve model identity and existing reverse accessors by reusing
+    # the registered class only within its own context.
     if (
-        cot_id is not None
-        and current_timestamp is not None
-        and getattr(actual_model, '_context_branch_id', None) == branch_id
+        getattr(actual_model, '_context_branch_id', None) == branch_id
+        and getattr(actual_model, '_built_cache_timestamp', None) == current_timestamp
+        and not _registration_rolled_back(actual_model)
     ):
         with CustomObjectType._global_lock:
             if not CustomObjectType.is_model_cached(cot_id, branch_id):
                 CustomObjectType._model_cache[(cot_id, branch_id)] = (actual_model, current_timestamp)
+        return actual_model
+    # The registered class is out of date, e.g. after a field was renamed or deleted, or was
+    # built for another context.  Build the current class if the source's context is active.
+    if branch_id == CustomObjectType._active_branch_id():
+        target = CustomObjectType.objects.filter(pk=cot_id).first()
+        if target is not None:
+            return target.get_model()
     return actual_model
 
 
@@ -1943,8 +1941,12 @@ class MultiObjectFieldType(FieldType):
             to_ct = f'{content_type.app_label}.{content_type.model}'
             to_model = apps.get_model(to_ct)
 
-        # Update through model's fields
+        # Update through model's fields, and drop what Django cached for the target it resolved
+        # while the class was being created.
         field.remote_field.model = to_model
+        field.related_model = to_model
+        field.__dict__.pop('path_infos', None)
+        field.__dict__.pop('reverse_path_infos', None)
 
         # Update through model's target field
         through_model = field.remote_field.through

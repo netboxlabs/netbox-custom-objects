@@ -2,6 +2,8 @@
 Tests for the CustomObjectTypeField model.
 """
 
+from unittest import mock
+
 from django.apps import apps as django_apps
 from django.core.exceptions import ValidationError
 from django.db import transaction
@@ -13,10 +15,16 @@ from django.utils import timezone
 from core.models import ManagedFile, ObjectType
 from dcim.models import Site
 from extras.models import CustomFieldChoiceSet, ScriptModule
+from netbox_custom_objects import models as models_module
 from netbox_custom_objects.api.serializers import get_serializer_class
 from netbox_custom_objects.constants import APP_LABEL
 from netbox_custom_objects.field_types import PolymorphicObjectReverseDescriptor
-from netbox_custom_objects.models import CustomObjectType, CustomObjectTypeField, _reverse_accessors
+from netbox_custom_objects.models import (
+    CustomObjectType,
+    CustomObjectTypeField,
+    _reverse_accessors,
+    model_in_generation,
+)
 
 from ..base import CustomObjectsTestCase
 
@@ -1087,6 +1095,107 @@ class RelatedNameTestCase(CustomObjectsTestCase, TestCase):
                 self.assertIs(certificates.model, CustomObjectType.objects.get(pk=self.cert_cot.pk).get_model())
                 self.assertEqual([c.pk for c in certificates], [cert.pk])
 
+    def test_out_of_date_registered_target_class_is_not_reused(self):
+        """A source resolves its target to the current class, not an out-of-date registered one."""
+        self.create_custom_object_type_field(
+            self.cert_cot,
+            name='slbs',
+            type='multiobject',
+            related_object_type=self.slb_object_type,
+            related_name='certificates',
+        )
+        notes = self.create_custom_object_type_field(self.slb_cot, name='notes', type='text')
+        self.cert_cot.get_model()
+        stale_slb_model = self.slb_cot.get_model()
+
+        # As if another worker renamed the field: the registered class keeps the old name.
+        CustomObjectTypeField.objects.filter(pk=notes.pk).update(name='remarks')
+        CustomObjectType.objects.filter(pk=self.slb_cot.pk).update(cache_timestamp=timezone.now())
+        CustomObjectType.clear_model_cache()
+        self.assertIs(django_apps.get_model(APP_LABEL, stale_slb_model.__name__), stale_slb_model)
+
+        cert_model = CustomObjectType.objects.get(pk=self.cert_cot.pk).get_model()
+        slb_model = cert_model._meta.get_field('slbs').related_model
+        self.assertIsNot(slb_model, stale_slb_model)
+        self.assertIn('remarks', [f.name for f in slb_model._meta.fields])
+        self.assertIs(CustomObjectType.objects.get(pk=self.slb_cot.pk).get_model(), slb_model)
+
+    def test_mutually_related_types_built_once_from_empty_cache(self):
+        """Two types related both ways are each built once, and relate to each other's classes."""
+        self.create_custom_object_type_field(
+            self.cert_cot,
+            name='slbs',
+            type='multiobject',
+            related_object_type=self.slb_object_type,
+            related_name='certificates',
+        )
+        self.create_custom_object_type_field(
+            self.slb_cot,
+            name='holder',
+            type='object',
+            related_object_type=ObjectType.objects.get_for_model(self.cert_cot.get_model()),
+            related_name='owned_slbs',
+        )
+        cert_model, slb_model = self.cert_cot.get_model(), self.slb_cot.get_model()
+        cert = cert_model.objects.create(name='cert-1')
+        slb = slb_model.objects.create(name='SLB-A', holder=cert)
+        cert.slbs.add(slb)
+
+        for first, second in ((self.cert_cot, self.slb_cot), (self.slb_cot, self.cert_cot)):
+            with self.subTest(first=first.slug):
+                # As in a worker after both types changed: nothing cached, registered classes out of date.
+                CustomObjectType.objects.filter(pk__in=[self.cert_cot.pk, self.slb_cot.pk]).update(
+                    cache_timestamp=timezone.now()
+                )
+                CustomObjectType.clear_model_cache()
+                with mock.patch(
+                    'netbox_custom_objects.models.generate_model', wraps=models_module.generate_model
+                ) as generate:
+                    CustomObjectType.objects.get(pk=first.pk).get_model()
+                    cert_model = CustomObjectType.objects.get(pk=self.cert_cot.pk).get_model()
+                    slb_model = CustomObjectType.objects.get(pk=self.slb_cot.pk).get_model()
+                built = [call.args[0] for call in generate.call_args_list]
+                self.assertCountEqual(built, [cert_model.__name__, slb_model.__name__])
+
+                self.assertIs(cert_model._meta.get_field('slbs').related_model, slb_model)
+                self.assertIs(slb_model._meta.get_field('holder').related_model, cert_model)
+                certificates = slb_model.objects.get(pk=slb.pk).certificates.all()
+                self.assertIs(certificates.model, cert_model)
+                self.assertEqual([c.pk for c in certificates], [cert.pk])
+                owned = cert_model.objects.get(pk=cert.pk).owned_slbs.all()
+                self.assertIs(owned.model, slb_model)
+                self.assertEqual([s.pk for s in owned], [slb.pk])
+
+    def test_failed_source_build_leaves_target_uncached(self):
+        """If building an out-of-date source type fails, the target's new class isn't cached."""
+        self.create_custom_object_type_field(
+            self.cert_cot,
+            name='slbs',
+            type='multiobject',
+            related_object_type=self.slb_object_type,
+            related_name='certificates',
+        )
+        self.cert_cot.get_model()
+        self.slb_cot.get_model()
+        CustomObjectType.objects.filter(pk__in=[self.cert_cot.pk, self.slb_cot.pk]).update(
+            cache_timestamp=timezone.now()
+        )
+
+        get_model = CustomObjectType.get_model
+
+        def failing_get_model(cot, *args, **kwargs):
+            if cot.pk == self.cert_cot.pk:
+                raise RuntimeError('source build failed')
+            return get_model(cot, *args, **kwargs)
+
+        with (
+            mock.patch.object(CustomObjectType, 'get_model', failing_get_model),
+            self.assertRaisesMessage(RuntimeError, 'source build failed'),
+        ):
+            CustomObjectType.objects.get(pk=self.slb_cot.pk).get_model()
+        self.assertFalse(CustomObjectType.is_model_cached(self.slb_cot.pk))
+        self.assertIsNone(model_in_generation(self.slb_cot.pk, None))
+
     def test_multiobject_field_without_related_name_has_no_reverse_accessor(self):
         """Without related_name, a MultiObject field has no reverse accessor on the related model."""
         self.create_custom_object_type_field(
@@ -1378,7 +1487,7 @@ class TargetsCustomObjectTypeTestCase(CustomObjectsTestCase, TestCase):
         source_type = self.create_custom_object_type(name='TargetsPolySource', slug='targets-poly-source')
         field = self.create_custom_object_type_field(
             source_type,
-            name='owner',
+            name='holder',
             type='object',
             is_polymorphic=True,
         )

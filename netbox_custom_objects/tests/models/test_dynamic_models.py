@@ -911,6 +911,8 @@ class StaleFKReferenceRegressionTestCase(CustomObjectsTestCase, TestCase):
             type='multiobject',
             related_object_type=self.cot_a.object_type,
         )
+        # Creating fields that point at A changes A, so take A's current class now.
+        self.model_a_v1 = CustomObjectType.objects.get(pk=self.cot_a.pk).get_model()
         # Generate B's model; this resolves the LazyForeignKey to model_a_v1
         self.cot_b.get_model()
         # Fetch fresh from cache to get the fully-resolved model
