@@ -2180,28 +2180,37 @@ class CustomObjectType(NetBoxModel):
         cache_entry = cls._model_cache.get((custom_object_type_id, branch_id))
         return cache_entry[1] if cache_entry else None
 
-    def _installs_inbound_accessor(self, inbound_field, owner_model, branch_id):
-        """Whether *owner_model*, cached for another type, moves *inbound_field*'s reverse accessor
-        onto this type's class being built.
+    @classmethod
+    def get_current_cached_model(cls, custom_object_type_id, branch_id, current_timestamp):
+        """Cached model for (cot, branch) if it's current, or None.
 
-        Not for this type's own fields: the class being built has them already, and the cached
-        class is the previous one.  Nor for an owner class that's out of date: the accessor would
-        return its instances, and the owner's next build installs the accessor itself.
+        *current_timestamp* is the type's ``cache_timestamp`` in the database.  A cached model
+        is current on the same terms as for ``get_model()``: built from that timestamp, and not
+        in a transaction that rolled back.  The caller must hold ``_global_lock``.
         """
+        cached, cached_timestamp = cls._model_cache.get((custom_object_type_id, branch_id), (None, None))
+        if (
+            cached is not None
+            and cached_timestamp
+            and cached_timestamp == current_timestamp
+            and not _registration_rolled_back(cached)
+        ):
+            return cached
+        return None
+
+    def _should_install_inbound_accessor(self, inbound_field, owner_model, branch_id):
+        """Return whether a current source model should provide an inbound reverse accessor.
+
+        *inbound_field* is annotated with its type's ``owner_cache_timestamp``.  The caller
+        must hold ``_global_lock``.
+        """
+        # Self-referential accessors are installed during model generation.
         if inbound_field.custom_object_type_id == self.id:
             return False
-        with self._global_lock:
-            cached, cached_timestamp = self._model_cache.get(
-                (inbound_field.custom_object_type_id, branch_id), (None, None)
-            )
-        if cached is not owner_model or not cached_timestamp:
-            return False
-        current_timestamp = (
-            CustomObjectType.objects.filter(pk=inbound_field.custom_object_type_id)
-            .values_list('cache_timestamp', flat=True)
-            .first()
+        current = self.get_current_cached_model(
+            inbound_field.custom_object_type_id, branch_id, inbound_field.owner_cache_timestamp
         )
-        return current_timestamp == cached_timestamp
+        return current is not None and current is owner_model
 
     @classmethod
     def is_model_cached(cls, custom_object_type_id, branch_id=None):
@@ -2631,6 +2640,8 @@ class CustomObjectType(NetBoxModel):
         :rtype: Model
         """
         branch_id = self._active_branch_id()
+        # Other types whose reverse accessors this model needs once it's built.
+        outdated_sources = set()
 
         # Lock guards the cache check, not the miss → re-cache window.  Two
         # threads can regenerate the same (cot_id, branch_id) in parallel;
@@ -2639,18 +2650,14 @@ class CustomObjectType(NetBoxModel):
         outdated_entry = False
         with self._global_lock:
             if self.is_model_cached(self.id, branch_id) and not no_cache:
-                cached_timestamp = self.get_cached_timestamp(self.id, branch_id)
-                model = self.get_cached_model(self.id, branch_id)
-                if (
-                    cached_timestamp
-                    and self.cache_timestamp
-                    and cached_timestamp == self.cache_timestamp
-                    and not _registration_rolled_back(model)
-                ):
+                model = self.get_current_cached_model(self.id, branch_id, self.cache_timestamp)
+                if model is not None:
                     # registry["search"] is global, not per-branch — re-bind so
                     # post_save's search-cache handler sees this context's fields.
                     self.register_custom_object_search_index(model)
                     return model
+                model = self.get_cached_model(self.id, branch_id)
+                cached_timestamp = self.get_cached_timestamp(self.id, branch_id)
                 outdated_entry = bool(cached_timestamp) and not _registration_rolled_back(model)
 
         # Either the cached model or this instance is out of date.  If it's this instance,
@@ -2844,11 +2851,24 @@ class CustomObjectType(NetBoxModel):
                 # through model's target FK to the freshly generated model class.
                 # (Same pattern as the existing fix for polymorphic source FKs above at
                 # _after_model_generation lines 526-531.)
-                for inbound_field in CustomObjectTypeField.objects.filter(
-                    related_object_type_id=self.object_type_id,
-                    type=CustomFieldTypeChoices.TYPE_MULTIOBJECT,
-                    is_polymorphic=False,
-                ).iterator():
+                for inbound_field in (
+                    CustomObjectTypeField.objects.filter(
+                        related_object_type_id=self.object_type_id,
+                        type=CustomFieldTypeChoices.TYPE_MULTIOBJECT,
+                        is_polymorphic=False,
+                    )
+                    .annotate(owner_cache_timestamp=F('custom_object_type__cache_timestamp'))
+                    .iterator()
+                ):
+                    owner_model = CustomObjectType.get_cached_model(inbound_field.custom_object_type_id, branch_id)
+                    install_accessor = self._should_install_inbound_accessor(inbound_field, owner_model, branch_id)
+                    # Only a Multi-object field with a related_name has a reverse accessor.
+                    if (
+                        not install_accessor
+                        and inbound_field.custom_object_type_id != self.id
+                        and inbound_field.related_name
+                    ):
+                        outdated_sources.add(inbound_field.custom_object_type_id)
                     # Patch only this branch context's classes; apps.all_models holds main's.
                     through_model = CustomObjectType.get_cached_through_model(
                         inbound_field.custom_object_type_id, inbound_field.through_model_name, branch_id
@@ -2872,7 +2892,6 @@ class CustomObjectType(NetBoxModel):
                     # The owning COT's cached model holds the M2M field itself, which must
                     # agree with the through model's target; otherwise Django can't build the
                     # join and filtering on the field fails.
-                    owner_model = CustomObjectType.get_cached_model(inbound_field.custom_object_type_id, branch_id)
                     if owner_model is None:
                         continue
                     m2m_field = next(
@@ -2886,19 +2905,26 @@ class CustomObjectType(NetBoxModel):
                     m2m_field.__dict__.pop('path_infos', None)
                     m2m_field.__dict__.pop('reverse_path_infos', None)
                     # The reverse accessor goes with it, onto the new class.
-                    if self._installs_inbound_accessor(inbound_field, owner_model, branch_id):
+                    if install_accessor:
                         m2m_field.contribute_to_related_class(model, m2m_field.remote_field)
 
                 # Same staleness problem exists for direct FK fields (TYPE_OBJECT):
                 # when this COT is regenerated, any cached model for another COT that
                 # holds a LazyForeignKey pointing here still references the old class.
                 # Walk inbound non-polymorphic object fields and patch them too.
-                for inbound_fk_field in CustomObjectTypeField.objects.filter(
-                    related_object_type_id=self.object_type_id,
-                    type=CustomFieldTypeChoices.TYPE_OBJECT,
-                    is_polymorphic=False,
-                ).iterator():
+                for inbound_fk_field in (
+                    CustomObjectTypeField.objects.filter(
+                        related_object_type_id=self.object_type_id,
+                        type=CustomFieldTypeChoices.TYPE_OBJECT,
+                        is_polymorphic=False,
+                    )
+                    .annotate(owner_cache_timestamp=F('custom_object_type__cache_timestamp'))
+                    .iterator()
+                ):
                     owner_model = CustomObjectType.get_cached_model(inbound_fk_field.custom_object_type_id, branch_id)
+                    install_accessor = self._should_install_inbound_accessor(inbound_fk_field, owner_model, branch_id)
+                    if not install_accessor and inbound_fk_field.custom_object_type_id != self.id:
+                        outdated_sources.add(inbound_fk_field.custom_object_type_id)
                     if owner_model is None:
                         continue
                     # Use local_fields list — avoids _relation_tree → get_models() recursion.
@@ -2914,7 +2940,7 @@ class CustomObjectType(NetBoxModel):
                     fk_field.__dict__.pop('path_infos', None)
                     fk_field.__dict__.pop('reverse_path_infos', None)
                     # The reverse accessor goes with it, onto the new class.
-                    if self._installs_inbound_accessor(inbound_fk_field, owner_model, branch_id):
+                    if install_accessor:
                         fk_field.contribute_to_related_class(model, fk_field.remote_field)
 
                 # Only cache fully-generated models.  Models generated with
@@ -2931,6 +2957,14 @@ class CustomObjectType(NetBoxModel):
 
         # Register the global SearchIndex for this model
         self.register_custom_object_search_index(model)
+
+        # A source type whose class in this context is out of date, or not built yet,
+        # installs its reverse accessor on this class when it's built.  Build it now, so the
+        # accessor is there before the source type is loaded.  This model is cached by now,
+        # so the source resolves its relation to it.
+        if not (skip_object_fields or skip_cot_object_fields):
+            for source in CustomObjectType.objects.filter(pk__in=outdated_sources):
+                source.get_model()
 
         return model
 

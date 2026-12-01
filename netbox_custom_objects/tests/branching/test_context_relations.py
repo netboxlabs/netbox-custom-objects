@@ -211,24 +211,40 @@ class MultiObjectFieldBranchContextTestCase(BranchingTestBase, _TestBase):
             service_model, product_model = self._models(self.services, self.products)
             service_model.objects.create(name='svc-1').bundled.set([product_model.objects.create(name='prod-1')])
         self.branch = _provision_branch('Context Branch', 'iterative', self.user)
+        # The branch relates another service to the product, so each context has its own sources.
+        with activate_branch(self.branch), event_tracking(_make_request(self.user)):
+            service_model, product_model = self._models(self.services, self.products)
+            service_model.objects.create(name='svc-2').bundled.set([product_model.objects.get(name='prod-1')])
         self.addCleanup(CustomObjectType.clear_model_cache)
 
     def _models(self, *cots):
         return [CustomObjectType.objects.get(pk=cot.pk).get_model() for cot in cots]
 
-    def _check(self, accessor='bundles', expected=('svc-1',)):
-        """The reverse accessor is on this context's target class and returns this context's sources."""
-        service_model, product_model = self._models(self.services, self.products)
+    def _check(self, accessor='bundles', expected=None, order=None):
+        """Verify the reverse accessor within the active branch context."""
+        if expected is None:
+            expected = ('svc-1', 'svc-2') if CustomObjectType._active_branch_id() else ('svc-1',)
+        order = order or (self.services, self.products)
+        loaded = dict(zip(order, self._models(*order), strict=True))
+        service_model, product_model = loaded[self.services], loaded[self.products]
         services = getattr(product_model.objects.get(name='prod-1'), accessor).all()
         self.assertIs(services.model, service_model)
         self.assertEqual(sorted(s.name for s in services), list(expected))
         return service_model, product_model
 
-    def test_main_and_branch(self):
+    def _check_main_and_branch(self, order):
+        # Main, the branch, then both again: each switch leaves the other context's classes
+        # cached in the process.
         for _ in range(2):
-            self._check()
+            self._check(order=order)
             with activate_branch(self.branch):
-                self._check()
+                self._check(order=order)
+
+    def test_target_type_loaded_first(self):
+        self._check_main_and_branch((self.products, self.services))
+
+    def test_source_type_loaded_first(self):
+        self._check_main_and_branch((self.services, self.products))
 
     def test_target_type_changed_in_branch(self):
         self._check()
@@ -240,6 +256,27 @@ class MultiObjectFieldBranchContextTestCase(BranchingTestBase, _TestBase):
             self.assertIn('sku', _field_names(product_model))
         _service_model, product_model = self._check()
         self.assertNotIn('sku', _field_names(product_model))
+
+    def test_related_name_change_in_branch_moves_accessor(self):
+        self._check_main_and_branch((self.products, self.services))
+        with activate_branch(self.branch), event_tracking(_make_request(self.user)):
+            field = CustomObjectTypeField.objects.get(custom_object_type=self.services, name='bundled')
+            field.related_name = 'packages'
+            field.save()
+            _service_model, product_model = self._check('packages')
+            self.assertFalse(hasattr(product_model, 'bundles'))
+        # Main's accessor is unchanged.
+        _service_model, product_model = self._check()
+        self.assertFalse(hasattr(product_model, 'packages'))
+
+    def test_field_delete_in_branch_removes_accessor(self):
+        self._check_main_and_branch((self.products, self.services))
+        with activate_branch(self.branch), event_tracking(_make_request(self.user)):
+            CustomObjectTypeField.objects.get(custom_object_type=self.services, name='bundled').delete()
+            _service_model, product_model = self._models(self.services, self.products)
+            self.assertFalse(hasattr(product_model, 'bundles'))
+        # Main's accessor is unchanged.
+        self._check()
 
     def test_field_added_in_branch(self):
         self._check()
@@ -253,7 +290,7 @@ class MultiObjectFieldBranchContextTestCase(BranchingTestBase, _TestBase):
             )
             service_model, product_model = self._models(self.services, self.products)
             service_model.objects.get(name='svc-1').extras.set([product_model.objects.get(name='prod-1')])
-            self._check('extra_for')
+            self._check('extra_for', expected=('svc-1',))
             self._check()
         # Main doesn't have the field.
         _service_model, product_model = self._check()
@@ -271,10 +308,35 @@ class MultiObjectFieldBranchContextTestCase(BranchingTestBase, _TestBase):
             )
             (service_model,) = self._models(self.services)
             field = service_model._meta.get_field('sites')
-            # Django's setup ran, but the accessor isn't on Site, which main shares.
+            # Preserve through-model initialization without modifying the shared Site model.
             self.assertEqual(field.m2m_column_name(), 'source_id')
             self.assertEqual(field.m2m_reverse_name(), 'target_id')
             self.assertFalse(hasattr(Site, 'branch_services'))
             service = service_model.objects.get(name='svc-1')
             service.sites.set([site])
             self.assertEqual(list(service_model.objects.filter(sites=site)), [service])
+
+    def test_branch_model_leaves_main_accessor_on_core_model(self):
+        with event_tracking(self.request):
+            site = Site.objects.create(name='Site 1', slug='site-1')
+            CustomObjectTypeField.objects.create(
+                custom_object_type=self.services,
+                name='sites',
+                type='multiobject',
+                related_object_type=ObjectType.objects.get_for_model(Site),
+                related_name='site_services',
+            )
+            (main_service_model,) = self._models(self.services)
+            main_service_model.objects.get(name='svc-1').sites.set([site])
+        main_accessor = Site.__dict__['site_services']
+        branch = _provision_branch('Site Branch', 'iterative', self.user)
+        with activate_branch(branch), event_tracking(_make_request(self.user)):
+            CustomObjectTypeField.objects.create(custom_object_type=self.services, name='tier', type='text')
+            (branch_service_model,) = self._models(self.services)
+            self.assertIsNot(branch_service_model, main_service_model)
+            self.assertIn('sites', [f.name for f in branch_service_model._meta.many_to_many])
+        # Building the branch's class left main's accessor on Site.
+        self.assertIs(Site.__dict__['site_services'], main_accessor)
+        services = Site.objects.get(pk=site.pk).site_services.all()
+        self.assertIs(services.model, main_service_model)
+        self.assertEqual([s.name for s in services], ['svc-1'])
