@@ -4,6 +4,7 @@ import warnings
 from contextlib import contextmanager
 
 from django.apps import apps
+from django.core.exceptions import FieldDoesNotExist
 from django.db import DEFAULT_DB_ALIAS, connections
 from django.db.models import Q, QuerySet
 from django.db.models.deletion import Collector
@@ -215,27 +216,55 @@ def _branch_lacks_table(collector, related_model):
     be main's, for a type or field the branch doesn't have, or has changed.  Through the search
     path, a table the branch lacks is main's: the deletion, and core's change logging, which
     follows the same relations, would change main's rows.  For such a table, ``delete()`` puts
-    an empty view under its name in the branch's schema (see ``models.shadow_main_tables()``).
-    If the branch has the table but not every column main's class reads, ``delete()`` refuses
-    the deletion, which would otherwise fail on the missing column.
+    an empty view under its name in the branch's schema (see ``models.shadow_main_tables()``),
+    and the deletion skips it: nothing in it is the branch's.  If the branch has the table but
+    not every column main's class reads, ``delete()`` refuses the deletion, which would
+    otherwise fail on the missing column.
+
+    For a through model, its source type's table is checked too: core's change logging reads
+    it through main's class to remove the deleted object from the field.
     """
-    if not (_is_custom_object_model(related_model) or _is_through_model(related_model)):
-        return False
-    table = related_model._meta.db_table
-    columns = {field.column for field in related_model._meta.local_concrete_fields}
+    if _is_through_model(related_model):
+        try:
+            source = related_model._meta.get_field('source').related_model
+        except FieldDoesNotExist:
+            source = None
+        if isinstance(source, type) and _is_custom_object_model(source):
+            _check_branch_table(collector, source)
+        return _check_branch_table(collector, related_model)
+    if _is_custom_object_model(related_model):
+        return _check_branch_table(collector, related_model)
+    return False
+
+
+def _check_branch_table(collector, model):
+    """See ``_branch_lacks_table()``: record what *model*'s table needs, and return whether the
+    deletion skips it."""
+    table = model._meta.db_table
+    columns = {field.column for field in model._meta.local_concrete_fields}
     relkind, own_columns = _branch_relations(collector).get(table, (None, set()))
     missing = columns - own_columns
     if relkind == 'r':
         if missing:
-            collector.__dict__.setdefault('_branch_schema_conflicts', {})[table] = (related_model, sorted(missing))
+            collector.__dict__.setdefault('_branch_schema_conflicts', {})[table] = (model, sorted(missing))
             return True
         return False
     # No table, or a view made earlier: an empty one, or one under a renamed through table's old
     # name, whose rows the custom objects' own deletion handles.  An empty one missing a column
     # main has added since is replaced.
     if relkind is None or missing:
-        collector.__dict__.setdefault('_branch_shadows', {})[table] = related_model
+        collector.__dict__.setdefault('_branch_shadows', {})[table] = model
     return True
+
+
+def _branch_is_syncing():
+    """True if the active branch is being synced, i.e. main's changes are being replayed in it."""
+    from netbox_branching.choices import BranchStatusChoices
+    from netbox_branching.contextvars import active_branch
+    from netbox_branching.models import Branch
+
+    branch = active_branch.get()
+    return branch is not None and Branch.objects.filter(pk=branch.pk, status=BranchStatusChoices.SYNCING).exists()
 
 
 def _prepare_branch_deletion(collector):
@@ -244,7 +273,7 @@ def _prepare_branch_deletion(collector):
     if conflicts:
         from netbox_custom_objects.models import BranchSchemaDiffers
 
-        raise BranchSchemaDiffers(conflicts)
+        raise BranchSchemaDiffers(conflicts, syncing=_branch_is_syncing())
     shadows = collector.__dict__.get('_branch_shadows')
     if shadows:
         from netbox_custom_objects.models import shadow_main_tables

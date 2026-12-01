@@ -98,6 +98,7 @@ from netbox_custom_objects.jobs import ReindexCustomObjectTypeJob
 from netbox_custom_objects.mixin_migration import heal_unmasked_fields
 from netbox_custom_objects.utilities import (
     _is_custom_object_model,
+    _is_through_model,
     _suppress_clear_cache,
     extract_cot_id_from_model_name,
     generate_model,
@@ -299,11 +300,25 @@ def shadow_main_tables(conn, models_by_table):
         return
     with conn.cursor() as cursor:
         for table_name, model in models_by_table.items():
-            columns = ', '.join(
-                f'NULL::{field.db_type(conn)} AS {conn.ops.quote_name(field.column)}'
-                for field in model._meta.local_concrete_fields
-            )
+            fields = model._meta.local_concrete_fields
             table = _qualified_name(conn, cursor, table_name)
+            # Another deletion in the branch may be making the same view: wait for it, then
+            # look again, as its view or a table created meanwhile can't be seen before.
+            cursor.execute('SELECT pg_advisory_xact_lock(hashtext(%s))', [table])
+            cursor.execute(
+                """
+                SELECT c.relkind, array_agg(a.attname::text)
+                FROM pg_catalog.pg_class c
+                JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped
+                WHERE c.relnamespace = current_schema()::regnamespace AND c.relname = %s
+                GROUP BY c.relkind
+                """,
+                [table_name],
+            )
+            row = cursor.fetchone()
+            if row is not None and (row[0] != 'v' or {f.column for f in fields} <= set(row[1])):
+                continue
+            columns = ', '.join(f'NULL::{f.db_type(conn)} AS {conn.ops.quote_name(f.column)}' for f in fields)
             cursor.execute(f'DROP VIEW IF EXISTS {table}')
             cursor.execute(f'CREATE VIEW {table} AS SELECT {columns} WHERE false')
 
@@ -497,18 +512,35 @@ class SchemaChangeRefused(AbortRequest):
 class BranchSchemaDiffers(AbortRequest):
     """A deletion in a branch refused, as a branch table lacks columns main's definition of its type uses."""
 
-    def __init__(self, conflicts):
+    def __init__(self, conflicts, syncing=False):
         """*conflicts* maps table names to ``(model, missing columns)``."""
         details = '; '.join(
-            f'{model._meta.verbose_name} ({", ".join(columns)})' for model, columns in conflicts.values()
+            f'{_describe_branch_table(model)} ({", ".join(columns)})' for model, columns in conflicts.values()
         )
-        super().__init__(
-            _(
+        if syncing:
+            message = _(
+                "A deletion from main can't be applied in this branch yet: it follows main's current "
+                "definition of custom object types whose tables in the branch don't have these columns: "
+                '{details}. This happens when main changed those types after the deletion.'
+            )
+        else:
+            message = _(
                 "This can't be deleted in this branch: deleting it follows main's definition of "
                 "custom object types whose tables in the branch don't have these columns: {details}. "
                 "Sync the branch, or delete it once the branch's changes to those types are merged."
-            ).format(details=details)
-        )
+            )
+        super().__init__(message.format(details=details))
+        # AbortRequest keeps only .message; str() and logs read args.
+        self.args = (self.message,)
+
+
+def _describe_branch_table(model):
+    """The custom object type, and for a through table its field, that *model*'s table belongs to."""
+    if _is_through_model(model):
+        source = model._meta.get_field('source').related_model
+        field_name = model._meta.db_table.removeprefix(f'{source._meta.db_table}_')
+        return f'{source._meta.verbose_name}, field {field_name}'
+    return str(model._meta.verbose_name)
 
 
 class TypeReferencedInBranches(AbortRequest):

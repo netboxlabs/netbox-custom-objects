@@ -14,7 +14,13 @@ from django.db.models.deletion import Collector
 
 from core.models import ObjectType
 from dcim.models import Site
-from netbox_custom_objects.models import BranchSchemaDiffers, CustomObjectType, CustomObjectTypeField
+from netbox_custom_objects.models import (
+    BranchSchemaDiffers,
+    CustomObjectType,
+    CustomObjectTypeField,
+    _describe_branch_table,
+    shadow_main_tables,
+)
 
 from .base import HAS_BRANCHING, BranchingTestBase, _make_request, _provision_branch, _TestBase
 
@@ -151,3 +157,73 @@ class BranchDeleteWithMainSchemaTestCase(BranchingTestBase, _TestBase):
         with activate_branch(branch):
             self.assertFalse(self._model(cot).objects.exists())
         self._assert_main_unchanged(cot)
+
+    def test_column_missing_from_branch_refuses_delete_through_multiobject_field(self):
+        with event_tracking(self.request):
+            cot = self._create_type()
+            field = CustomObjectTypeField.objects.create(
+                custom_object_type=cot, name='sites', type='multiobject', related_object_type=self.site_ot
+            )
+            self._model(cot).objects.create(name='holder-1').sites.set([self.site])
+        branch = _provision_branch('Branch', 'iterative', self.user)
+        with event_tracking(self.request):
+            CustomObjectTypeField.objects.create(custom_object_type=cot, name='notes', type='text')
+        model = self._model(cot)
+
+        with (
+            activate_branch(branch),
+            event_tracking(_make_request(self.user)),
+            self.assertRaisesMessage(BranchSchemaDiffers, f'{model._meta.verbose_name} (notes)'),
+        ):
+            Site.objects.get(pk=self.site.pk).delete()
+        self.assertEqual(list(self._model(cot).objects.get(name='holder-1').sites.all()), [self.site])
+
+        through = CustomObjectType.get_cached_through_model(cot.pk, field.through_model_name)
+        self.assertEqual(_describe_branch_table(through), f'{model._meta.verbose_name}, field sites')
+
+    def test_sync_replaying_deletion_main_followed_by_field_change(self):
+        with event_tracking(self.request):
+            cot = self._create_type()
+            self._add_site_field(cot, 'set_null')
+            self._model(cot).objects.create(name='holder-1', site=self.site)
+        branch = _provision_branch('Branch', 'iterative', self.user)
+        with event_tracking(self.request):
+            Site.objects.get(pk=self.site.pk).delete()
+            CustomObjectTypeField.objects.create(custom_object_type=cot, name='notes', type='text')
+        self._model(cot)
+
+        with self.assertRaisesMessage(BranchSchemaDiffers, "can't be applied in this branch yet"):
+            branch.sync(user=self.user, commit=True)
+
+    def test_shadow_view_made_once(self):
+        with event_tracking(self.request):
+            cot = self._create_type()
+            self._add_site_field(cot)
+        model = self._model(cot)
+        branch = _provision_branch('Branch', 'iterative', self.user)
+        conn = connections[branch.connection_name]
+        table = 'custom_objects_shadow_check'
+
+        def relation():
+            with conn.cursor() as cursor:
+                cursor.execute(
+                    'SELECT oid, relkind FROM pg_class WHERE relnamespace = %s::regnamespace AND relname = %s',
+                    [branch.schema_name, table],
+                )
+                return cursor.fetchone()
+
+        with activate_branch(branch):
+            shadow_main_tables(conn, {table: model})
+            view = relation()
+            self.assertEqual(view[1], 'v')
+            # Another deletion that needs the same view keeps the one it finds.
+            shadow_main_tables(conn, {table: model})
+            self.assertEqual(relation(), view)
+            # A table created meanwhile, e.g. by a sync, is left alone.
+            shadow_main_tables(conn, {model._meta.db_table: model})
+            with conn.cursor() as cursor:
+                cursor.execute(
+                    'SELECT relkind FROM pg_class WHERE relnamespace = %s::regnamespace AND relname = %s',
+                    [branch.schema_name, model._meta.db_table],
+                )
+                self.assertEqual(cursor.fetchone()[0], 'r')
