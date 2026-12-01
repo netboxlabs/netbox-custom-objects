@@ -378,7 +378,6 @@ class BranchCOTDeletionIsolationTestCase(BranchingTestBase, _TestBase):
             self.assertFalse(CustomObjectTypeField.objects.filter(custom_object_type=source, name='targets').exists())
 
         registered = apps.all_models['netbox_custom_objects']
-        registered = apps.all_models['netbox_custom_objects']
         self.assertIs(registered.get(through_key), main_through)
         self.assertIs(CustomObjectType.get_cached_through_model(source.pk, main_through.__name__), main_through)
         source_model = CustomObjectType.objects.get(pk=source.pk).get_model()
@@ -386,6 +385,48 @@ class BranchCOTDeletionIsolationTestCase(BranchingTestBase, _TestBase):
             list(source_model.objects.get(name='src').targets.values_list('name', flat=True)),
             ['linked'],
         )
+
+    def _test_branch_multiobject_field_delete_leaves_main_through(self, is_polymorphic):
+        # Django needs main's through model to cascade deletions.
+        site_ot = ObjectType.objects.get(app_label='dcim', model='site')
+        with event_tracking(self.request):
+            cot = CustomObjectType.objects.create(name='holder', slug='holder')
+            CustomObjectTypeField.objects.create(custom_object_type=cot, name='name', label='Name', type='text')
+            field = CustomObjectTypeField.objects.create(
+                custom_object_type=cot,
+                name='targets',
+                label='Targets',
+                type='multiobject',
+                is_polymorphic=is_polymorphic,
+                related_object_type=None if is_polymorphic else site_ot,
+            )
+            if is_polymorphic:
+                field.related_object_types.set([site_ot])
+            sites = [Site.objects.create(name=f'Site {i}', slug=f'site-{i}') for i in range(2)]
+            main_model = CustomObjectType.objects.get(pk=cot.pk).get_model()
+            main_model.objects.create(name='holder-1').targets.set(sites)
+        main_through = apps.get_model('netbox_custom_objects', field.through_model_name)
+        self.assertEqual(main_through.objects.count(), 2)
+
+        branch = _provision_branch('Field Delete Branch', user=self.user)
+        with activate_branch(branch), event_tracking(_make_request(self.user)):
+            CustomObjectTypeField.objects.get(pk=field.pk).delete()
+            self.assertFalse(CustomObjectTypeField.objects.filter(pk=field.pk).exists())
+
+        self.assertIs(apps.all_models['netbox_custom_objects'].get(main_through.__name__.lower()), main_through)
+        main_model = CustomObjectType.objects.get(pk=cot.pk).get_model()
+        self.assertCountEqual(main_model.objects.get(name='holder-1').targets.all(), sites)
+        with event_tracking(self.request):
+            main_model.objects.get(name='holder-1').delete()
+        self.assertFalse(main_model.objects.exists())
+        self.assertEqual(main_through.objects.count(), 0)
+        self.assertEqual(Site.objects.filter(pk__in=[s.pk for s in sites]).count(), 2)
+
+    def test_branch_multiobject_field_delete_leaves_main_through(self):
+        self._test_branch_multiobject_field_delete_leaves_main_through(is_polymorphic=False)
+
+    def test_branch_polymorphic_multiobject_field_delete_leaves_main_through(self):
+        self._test_branch_multiobject_field_delete_leaves_main_through(is_polymorphic=True)
 
     def test_branch_only_self_referencing_delete_unregisters_replacement(self):
         # Deleting the self-referencing field mid-delete regenerates the model,
