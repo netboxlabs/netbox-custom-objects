@@ -77,9 +77,21 @@ class CustomObjectTypeFieldTestCase(CustomObjectsTestCase, TestCase):
             'limit',
             'search',
             'start',
+            'changelog',
+            'class_type',
+            'display',
+            'url',
+            'add_tags',
+            'changelog_message',
+            'empty_values',
+            'get_config_context',
+            'get_queryset',
+            'get_url',
+            'is_type_of',
+            'remove_tags',
         )
         for reserved in reserved_names:
-            with self.assertRaises(ValidationError, msg=f'Expected ValidationError for reserved name={reserved!r}'):
+            with self.assertRaisesMessage(ValidationError, f'Field name "{reserved}" is reserved'):
                 field = CustomObjectTypeField(
                     custom_object_type=self.custom_object_type,
                     name=reserved,

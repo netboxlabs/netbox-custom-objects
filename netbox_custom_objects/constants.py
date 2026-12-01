@@ -38,16 +38,21 @@ CONFIG_CONTEXT_DIMENSION_FIELDS = {
 }
 
 # Field names that are reserved and cannot be used for custom object fields: attributes
-# every custom object has, and the query parameters, filters and filterset methods of a
-# type's list views and REST API, which a filter for the field would replace.
+# every custom object has, names its REST API serializer and GraphQL type use (such as
+# url, display and changelog_message), and the query parameters, filters and filterset
+# methods of a type's list views and REST API, which a filter for the field would replace.
 # Keep in alphabetical order for ease of reading error message.
 RESERVED_FIELD_NAMES = [
     '_meta',
     '_state',
     'DoesNotExist',
     'MultipleObjectsReturned',
+    'add_tags',
     'bookmarks',
     'brief',
+    'changelog',
+    'changelog_message',
+    'class_type',
     'clean',
     'clone',
     'contacts',
@@ -57,7 +62,9 @@ RESERVED_FIELD_NAMES = [
     'custom_object_type',
     'custom_object_type_id',
     'delete',
+    'display',
     'embedded',
+    'empty_values',
     'export',
     'fields',
     'filter',
@@ -65,10 +72,14 @@ RESERVED_FIELD_NAMES = [
     'filter_owner_group_id',
     'format',
     'full_clean',
-    'get_filters',
     'get_absolute_url',
+    'get_config_context',
+    'get_filters',
+    'get_queryset',
+    'get_url',
     'id',
     'images',
+    'is_type_of',
     'jobs',
     'journal_entries',
     'last_updated',
@@ -89,6 +100,7 @@ RESERVED_FIELD_NAMES = [
     'pk',
     'q',
     'refresh_from_db',
+    'remove_tags',
     'save',
     'search',
     'serialize_object',
@@ -101,6 +113,7 @@ RESERVED_FIELD_NAMES = [
     'tags',
     'to_objectchange',
     'updated_by_request',
+    'url',
 ]
 
 # Search weight for a custom object's rendered display_expression (see CustomObject._display).

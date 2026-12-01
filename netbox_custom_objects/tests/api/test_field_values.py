@@ -11,7 +11,7 @@ from rest_framework import status
 from rest_framework.test import APIClient
 
 from core.models import ObjectType
-from netbox_custom_objects.models import CustomObjectType
+from netbox_custom_objects.models import CustomObjectType, CustomObjectTypeField
 from users.models import ObjectPermission
 from utilities.testing import TestCase as NetBoxTestCase
 from utilities.testing import create_test_user
@@ -490,6 +490,50 @@ class URLFieldLinkTitleAPITestCase(CustomObjectsTestCase, NetBoxTestCase):
         obj = self.model.objects.get(pk=response.data['id'])
         self.assertEqual(obj.website, 'https://example.com/')
         self.assertEqual(obj.website_title, '')
+
+    def test_rename_legacy_url_field_restores_api_url(self):
+        """Renaming a legacy url field preserves its data and restores the API link."""
+        # Simulate a field created before the name was reserved
+        field = self.create_custom_object_type_field(self.cot, name='url', label='URL', type='url')
+        obj = self.cot.get_model().objects.create(name='Box', url='https://example.com/', url_title='Example Site')
+        detail_url = self._detail_url(obj)
+        perm = ObjectPermission(name='rename fields', actions=['change'])
+        perm.save()
+        perm.users.add(self.user)
+        perm.object_types.add(ObjectType.objects.get_for_model(CustomObjectTypeField))
+
+        # Until it's renamed, the legacy field replaces the API link
+        response = self.client.get(detail_url, **self.header)
+        self.assertEqual(response.status_code, status.HTTP_200_OK, response.data)
+        self.assertEqual(response.data['url'], 'https://example.com/')
+
+        response = self.client.patch(
+            reverse('plugins-api:netbox_custom_objects-api:customobjecttypefield-detail', kwargs={'pk': field.pk}),
+            {'name': 'website_url'},
+            format='json',
+            **self.header,
+        )
+        self.assertEqual(response.status_code, status.HTTP_200_OK, response.data)
+        field.refresh_from_db()
+        self.assertEqual(field.name, 'website_url')
+        self.assertEqual(field.label, 'URL')
+        obj = self.cot.get_model().objects.get(pk=obj.pk)
+        self.assertEqual(obj.website_url, 'https://example.com/')
+        self.assertEqual(obj.website_url_title, 'Example Site')
+
+        response = self.client.get(detail_url, **self.header)
+        self.assertEqual(response.status_code, status.HTTP_200_OK, response.data)
+        self.assertEqual(response.data['url'], response.wsgi_request.build_absolute_uri(detail_url))
+        self.assertEqual(response.data['display'], 'Box')
+        self.assertEqual(response.data['website_url'], 'https://example.com/')
+        self.assertEqual(response.data['website_url_title'], 'Example Site')
+        self.assertNotIn('url_title', response.data)
+
+        response = self.client.get(detail_url, {'brief': 'true'}, **self.header)
+        self.assertEqual(response.status_code, status.HTTP_200_OK, response.data)
+        self.assertEqual(response.data['url'], response.wsgi_request.build_absolute_uri(detail_url))
+        self.assertEqual(response.data['display'], 'Box')
+        self.assertNotIn('website_url', response.data)
 
 
 class RequiredScalarFieldAPITestCase(CustomObjectsTestCase, NetBoxTestCase):
