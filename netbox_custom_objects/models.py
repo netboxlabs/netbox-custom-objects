@@ -2180,6 +2180,29 @@ class CustomObjectType(NetBoxModel):
         cache_entry = cls._model_cache.get((custom_object_type_id, branch_id))
         return cache_entry[1] if cache_entry else None
 
+    def _installs_inbound_accessor(self, inbound_field, owner_model, branch_id):
+        """Whether *owner_model*, cached for another type, moves *inbound_field*'s reverse accessor
+        onto this type's class being built.
+
+        Not for this type's own fields: the class being built has them already, and the cached
+        class is the previous one.  Nor for an owner class that's out of date: the accessor would
+        return its instances, and the owner's next build installs the accessor itself.
+        """
+        if inbound_field.custom_object_type_id == self.id:
+            return False
+        with self._global_lock:
+            cached, cached_timestamp = self._model_cache.get(
+                (inbound_field.custom_object_type_id, branch_id), (None, None)
+            )
+        if cached is not owner_model or not cached_timestamp:
+            return False
+        current_timestamp = (
+            CustomObjectType.objects.filter(pk=inbound_field.custom_object_type_id)
+            .values_list('cache_timestamp', flat=True)
+            .first()
+        )
+        return current_timestamp == cached_timestamp
+
     @classmethod
     def is_model_cached(cls, custom_object_type_id, branch_id=None):
         """True if a model is cached for (cot, branch)."""
@@ -2863,7 +2886,8 @@ class CustomObjectType(NetBoxModel):
                     m2m_field.__dict__.pop('path_infos', None)
                     m2m_field.__dict__.pop('reverse_path_infos', None)
                     # The reverse accessor goes with it, onto the new class.
-                    m2m_field.contribute_to_related_class(model, m2m_field.remote_field)
+                    if self._installs_inbound_accessor(inbound_field, owner_model, branch_id):
+                        m2m_field.contribute_to_related_class(model, m2m_field.remote_field)
 
                 # Same staleness problem exists for direct FK fields (TYPE_OBJECT):
                 # when this COT is regenerated, any cached model for another COT that
@@ -2890,7 +2914,8 @@ class CustomObjectType(NetBoxModel):
                     fk_field.__dict__.pop('path_infos', None)
                     fk_field.__dict__.pop('reverse_path_infos', None)
                     # The reverse accessor goes with it, onto the new class.
-                    fk_field.contribute_to_related_class(model, fk_field.remote_field)
+                    if self._installs_inbound_accessor(inbound_fk_field, owner_model, branch_id):
+                        fk_field.contribute_to_related_class(model, fk_field.remote_field)
 
                 # Only cache fully-generated models.  Models generated with
                 # skip_object_fields=True or skip_cot_object_fields=True omit FK

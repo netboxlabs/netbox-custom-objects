@@ -1660,9 +1660,11 @@ class CustomManyToManyField(models.ManyToManyField):
 
     def contribute_to_related_class(self, cls, related):
         # As LazyForeignKey: leave another branch context's class for the target alone;
-        # after_model_generation() installs the accessor on this context's own class.
+        # after_model_generation() installs the accessor on this context's own class.  The
+        # rest of Django's setup (the through table's column and field names) still runs,
+        # with the accessor put on a throwaway class.
         if getattr(cls, '_context_branch_id', None) != getattr(self.model, '_context_branch_id', None):
-            return
+            cls = type('_DiscardedReverseAccessor', (), {})
         super().contribute_to_related_class(cls, related)
 
     def get_joining_columns(self, reverse_join=False):
@@ -1937,7 +1939,14 @@ class MultiObjectFieldType(FieldType):
                 raise ValueError(
                     f'Expected table<id>model name for {APP_LABEL} content type, got {content_type.model!r}'
                 )
-            to_model = CustomObjectType.objects.get(pk=custom_object_type_id).get_model()
+            # The target's class for the context *model* was built for, which get_model()
+            # returns when that context is the active one.
+            branch_id = getattr(model, '_context_branch_id', None)
+            to_model = None
+            if branch_id != CustomObjectType._active_branch_id():
+                to_model = CustomObjectType.get_cached_model(int(custom_object_type_id), branch_id)
+            if to_model is None:
+                to_model = CustomObjectType.objects.get(pk=custom_object_type_id).get_model()
         else:
             to_ct = f'{content_type.app_label}.{content_type.model}'
             to_model = apps.get_model(to_ct)

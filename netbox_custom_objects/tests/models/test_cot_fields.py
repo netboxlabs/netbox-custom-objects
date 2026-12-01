@@ -1004,6 +1004,63 @@ class RelatedNameTestCase(CustomObjectsTestCase, TestCase):
         backup = slb_model.objects.get(pk=backup.pk)
         self.assertEqual(list(backup.primaries.values_list('pk', flat=True)), [primary.pk])
 
+    def test_self_referential_reverse_accessor_after_renaming_another_field(self):
+        """The reverse accessor of a field to its own type is the rebuilt class's, not the previous one's."""
+        for field_type, name, related_name, notes_name in (
+            ('multiobject', 'backups', 'primaries', 'notes'),
+            ('object', 'backup', 'primary_of', 'comments'),
+        ):
+            with self.subTest(field_type=field_type):
+                self.create_custom_object_type_field(
+                    self.slb_cot,
+                    name=name,
+                    type=field_type,
+                    related_object_type=self.slb_object_type,
+                    related_name=related_name,
+                )
+                notes = self.create_custom_object_type_field(self.slb_cot, name=notes_name, type='text')
+                slb_model = self.slb_cot.get_model()
+                backup = slb_model.objects.create(name='SLB-B')
+                primary = slb_model.objects.create(
+                    name='SLB-A', **({} if field_type == 'multiobject' else {name: backup})
+                )
+                if field_type == 'multiobject':
+                    primary.backups.add(backup)
+
+                notes = CustomObjectTypeField.objects.get(pk=notes.pk)
+                notes.name = f'{notes_name}_renamed'
+                notes.save()
+                # As the rename itself does, rebuild while the previous class is still cached.
+                slb_model = CustomObjectType.objects.get(pk=self.slb_cot.pk).get_model(no_cache=True)
+                backup = slb_model.objects.get(pk=backup.pk)
+                primaries = getattr(backup, related_name).all()
+                self.assertIs(primaries.model, slb_model)
+                self.assertEqual([p.pk for p in primaries], [primary.pk])
+
+    def test_reverse_accessor_uses_current_class_of_source_type(self):
+        """Rebuilding the target before an out-of-date source leaves the accessor to the source's current class."""
+        self.create_custom_object_type_field(
+            self.cert_cot,
+            name='slbs',
+            type='multiobject',
+            related_object_type=self.slb_object_type,
+            related_name='certificates',
+        )
+        cert_model = self.cert_cot.get_model()
+        slb_model = self.slb_cot.get_model()
+        slb = slb_model.objects.create(name='SLB-A')
+        cert = cert_model.objects.create(name='cert-1')
+        cert.slbs.add(slb)
+
+        # The source type changes, then the target's class is rebuilt before the source's.
+        self.create_custom_object_type_field(self.cert_cot, name='serial', type='text')
+        self.create_custom_object_type_field(self.slb_cot, name='notes', type='text')
+        slb_model = CustomObjectType.objects.get(pk=self.slb_cot.pk).get_model()
+        cert_model = CustomObjectType.objects.get(pk=self.cert_cot.pk).get_model()
+        certificates = slb_model.objects.get(pk=slb.pk).certificates.all()
+        self.assertIs(certificates.model, cert_model)
+        self.assertEqual([c.pk for c in certificates], [cert.pk])
+
     def test_multiobject_field_without_related_name_has_no_reverse_accessor(self):
         """Without related_name, a MultiObject field has no reverse accessor on the related model."""
         self.create_custom_object_type_field(

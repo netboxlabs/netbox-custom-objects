@@ -9,6 +9,8 @@ instance of that class fails Django's isinstance checks.
 from django.db import transaction
 from django.utils import timezone
 
+from core.models import ObjectType
+from dcim.models import Site
 from netbox_custom_objects.models import CustomObjectType, CustomObjectTypeField
 
 from .base import HAS_BRANCHING, BranchingTestBase, _make_request, _provision_branch, _TestBase
@@ -256,3 +258,23 @@ class MultiObjectFieldBranchContextTestCase(BranchingTestBase, _TestBase):
         # Main doesn't have the field.
         _service_model, product_model = self._check()
         self.assertFalse(hasattr(product_model, 'extra_for'))
+
+    def test_field_to_core_model_added_in_branch(self):
+        with activate_branch(self.branch), event_tracking(_make_request(self.user)):
+            site = Site.objects.create(name='Site 1', slug='site-1')
+            CustomObjectTypeField.objects.create(
+                custom_object_type=self.services,
+                name='sites',
+                type='multiobject',
+                related_object_type=ObjectType.objects.get_for_model(Site),
+                related_name='branch_services',
+            )
+            (service_model,) = self._models(self.services)
+            field = service_model._meta.get_field('sites')
+            # Django's setup ran, but the accessor isn't on Site, which main shares.
+            self.assertEqual(field.m2m_column_name(), 'source_id')
+            self.assertEqual(field.m2m_reverse_name(), 'target_id')
+            self.assertFalse(hasattr(Site, 'branch_services'))
+            service = service_model.objects.get(name='svc-1')
+            service.sites.set([site])
+            self.assertEqual(list(service_model.objects.filter(sites=site)), [service])
