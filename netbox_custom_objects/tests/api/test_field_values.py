@@ -432,10 +432,11 @@ class URLFieldLinkTitleAPITestCase(CustomObjectsTestCase, NetBoxTestCase):
         )
         cls.create_custom_object_type_field(cls.cot, name='name', type='text', primary=True, required=True)
         cls.create_custom_object_type_field(cls.cot, name='website', type='url')
-        cls.model = cls.cot.get_model()
 
     def setUp(self):
         super().setUp()
+        # Per test, so the model and its global search index match the schema after a rollback
+        self.model = self.cot.get_model()
         self.user = create_test_user('linkuser')
         self.client = APIClient()
         token_key = create_token(self.user)
