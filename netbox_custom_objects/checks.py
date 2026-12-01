@@ -18,10 +18,12 @@ from importlib.metadata import version as _pkg_version
 
 from django.apps import apps
 from django.conf import settings
-from django.core.checks import Error, Warning, register
+from django.core.checks import Error, Tags, Warning, register
+from django.db import DEFAULT_DB_ALIAS, connections
 from packaging.version import InvalidVersion, Version
 
 from netbox.plugins import get_plugin_config
+from netbox_custom_objects.constants import RESERVED_FIELD_NAMES
 from netbox_custom_objects.utilities import is_branching_enabled
 
 # Version floors enforced only when netbox-branching is installed.
@@ -156,4 +158,30 @@ def check_exempt_schema_models(app_configs, **kwargs):
             hint="Remove the Custom Objects models from PLUGINS_CONFIG['netbox_branching']['exempt_models'].",
             id='netbox_custom_objects.W004',
         )
+    ]
+
+
+@register(Tags.database)
+def check_reserved_field_names(app_configs, databases=None, **kwargs):
+    """Warn about existing fields that use reserved names."""
+    if DEFAULT_DB_ALIAS not in (databases or ()):
+        return []
+    from netbox_custom_objects.models import CustomObjectTypeField
+
+    # Checks run before migrations: skip a fresh install, and select only columns the initial migration created
+    if CustomObjectTypeField._meta.db_table not in connections[DEFAULT_DB_ALIAS].introspection.table_names():
+        return []
+    fields = (
+        CustomObjectTypeField.objects.using(DEFAULT_DB_ALIAS)
+        .filter(name__in=RESERVED_FIELD_NAMES)
+        .order_by('custom_object_type__name', 'name')
+        .values_list('custom_object_type__name', 'name')
+    )
+    return [
+        Warning(
+            f'Custom Object Type "{type_name}" has a field named "{field_name}", which is reserved.',
+            hint='See "Reserved Field Names" in the Custom Objects upgrade documentation.',
+            id='netbox_custom_objects.W005',
+        )
+        for type_name, field_name in fields
     ]
