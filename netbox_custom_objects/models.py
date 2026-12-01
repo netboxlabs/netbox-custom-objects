@@ -2862,6 +2862,8 @@ class CustomObjectType(NetBoxModel):
                     m2m_field.related_model = model
                     m2m_field.__dict__.pop('path_infos', None)
                     m2m_field.__dict__.pop('reverse_path_infos', None)
+                    # The reverse accessor goes with it, onto the new class.
+                    m2m_field.contribute_to_related_class(model, m2m_field.remote_field)
 
                 # Same staleness problem exists for direct FK fields (TYPE_OBJECT):
                 # when this COT is regenerated, any cached model for another COT that

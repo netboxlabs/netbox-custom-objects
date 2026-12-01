@@ -1658,6 +1658,13 @@ class CustomManyToManyField(models.ManyToManyField):
         super().contribute_to_class(cls, name, **kwargs)
         setattr(cls, name, CustomManyToManyDescriptor(self))
 
+    def contribute_to_related_class(self, cls, related):
+        # As LazyForeignKey: leave another branch context's class for the target alone;
+        # after_model_generation() installs the accessor on this context's own class.
+        if getattr(cls, '_context_branch_id', None) != getattr(self.model, '_context_branch_id', None):
+            return
+        super().contribute_to_related_class(cls, related)
+
     def get_joining_columns(self, reverse_join=False):
         if reverse_join:
             return ((self.m2m_reverse_field_name(), 'id'),)
@@ -1951,12 +1958,11 @@ class MultiObjectFieldType(FieldType):
         target_field.remote_field.model = to_model
         target_field.related_model = to_model
 
-        if is_self_referential:
-            # While this class was being created, Django resolved the lazy target to the
-            # class then registered under its name (the previous one, if any) and
-            # installed the reverse accessor there.  Install it on this class, as
-            # LazyForeignKey does for a self-referential FK.
-            field.contribute_to_related_class(model, field.remote_field)
+        # While this class was being created, Django resolved the lazy target to the class
+        # registered under its name: main's, or for a self-referential field the previous
+        # class, if any.  Install the reverse accessor on this context's own target class,
+        # as LazyForeignKey does.
+        field.contribute_to_related_class(to_model, field.remote_field)
 
     def create_m2m_table(self, instance, model, field_name, schema_conn=None, field=None):
         """

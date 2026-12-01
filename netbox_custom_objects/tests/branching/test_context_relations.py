@@ -185,3 +185,74 @@ class SelfReferentialObjectFieldBranchContextTestCase(BranchingTestBase, _TestBa
             self.assertNotIn('rack', _field_names(self._check()))
             with activate_branch(self.branch):
                 self.assertIn('rack', _field_names(self._check()))
+
+
+class MultiObjectFieldBranchContextTestCase(BranchingTestBase, _TestBase):
+    def setUp(self):
+        super().setUp()
+        with event_tracking(self.request):
+            self.products = CustomObjectType.objects.create(name='product', slug='products')
+            CustomObjectTypeField.objects.create(
+                custom_object_type=self.products, name='name', type='text', primary=True
+            )
+            self.services = CustomObjectType.objects.create(name='service', slug='services')
+            CustomObjectTypeField.objects.create(
+                custom_object_type=self.services, name='name', type='text', primary=True
+            )
+            CustomObjectTypeField.objects.create(
+                custom_object_type=self.services,
+                name='bundled',
+                type='multiobject',
+                related_object_type=self.products.object_type,
+                related_name='bundles',
+            )
+            service_model, product_model = self._models(self.services, self.products)
+            service_model.objects.create(name='svc-1').bundled.set([product_model.objects.create(name='prod-1')])
+        self.branch = _provision_branch('Context Branch', 'iterative', self.user)
+        self.addCleanup(CustomObjectType.clear_model_cache)
+
+    def _models(self, *cots):
+        return [CustomObjectType.objects.get(pk=cot.pk).get_model() for cot in cots]
+
+    def _check(self, accessor='bundles', expected=('svc-1',)):
+        """The reverse accessor is on this context's target class and returns this context's sources."""
+        service_model, product_model = self._models(self.services, self.products)
+        services = getattr(product_model.objects.get(name='prod-1'), accessor).all()
+        self.assertIs(services.model, service_model)
+        self.assertEqual(sorted(s.name for s in services), list(expected))
+        return service_model, product_model
+
+    def test_main_and_branch(self):
+        for _ in range(2):
+            self._check()
+            with activate_branch(self.branch):
+                self._check()
+
+    def test_target_type_changed_in_branch(self):
+        self._check()
+        with activate_branch(self.branch), event_tracking(_make_request(self.user)):
+            self._check()
+            # The product's class is rebuilt; the accessor moves to the new class.
+            CustomObjectTypeField.objects.create(custom_object_type=self.products, name='sku', type='text')
+            _service_model, product_model = self._check()
+            self.assertIn('sku', _field_names(product_model))
+        _service_model, product_model = self._check()
+        self.assertNotIn('sku', _field_names(product_model))
+
+    def test_field_added_in_branch(self):
+        self._check()
+        with activate_branch(self.branch), event_tracking(_make_request(self.user)):
+            CustomObjectTypeField.objects.create(
+                custom_object_type=self.services,
+                name='extras',
+                type='multiobject',
+                related_object_type=self.products.object_type,
+                related_name='extra_for',
+            )
+            service_model, product_model = self._models(self.services, self.products)
+            service_model.objects.get(name='svc-1').extras.set([product_model.objects.get(name='prod-1')])
+            self._check('extra_for')
+            self._check()
+        # Main doesn't have the field.
+        _service_model, product_model = self._check()
+        self.assertFalse(hasattr(product_model, 'extra_for'))
