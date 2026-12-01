@@ -148,6 +148,8 @@ def _related_objects(self, related_model, related_fields, objs):
     target field's values runs the same query without that class check.
     """
     in_branch = self.using != DEFAULT_DB_ALIAS and _is_through_model(related_model)
+    if self.using != DEFAULT_DB_ALIAS and _branch_lacks_table(self, related_model):
+        return related_model._base_manager.using(self.using).none()
     model = objs.model if isinstance(objs, QuerySet) else type(objs[0]) if objs else None
     if model is None or not _is_custom_object_model(model):
         if in_branch and related_model._meta.db_table not in _own_tables(self):
@@ -179,6 +181,75 @@ def _own_tables(collector):
 
         tables = collector._own_tables = _own_table_names(connections[collector.using])
     return tables
+
+
+def _branch_relations(collector):
+    """``{name: (relkind, columns)}`` of the custom object tables and views in the schema of
+    *collector*'s branch connection, looked up once per collector."""
+    relations = collector.__dict__.get('_branch_relations')
+    if relations is None:
+        relations = {}
+        with connections[collector.using].cursor() as cursor:
+            cursor.execute(
+                """
+                SELECT c.relname, c.relkind, a.attname
+                FROM pg_catalog.pg_class c
+                JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+                JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped
+                WHERE n.nspname = current_schema() AND c.relkind IN ('r', 'v')
+                  AND starts_with(c.relname, 'custom_objects_')
+                """
+            )
+            for name, relkind, column in cursor.fetchall():
+                relations.setdefault(name, (relkind, set()))[1].add(column)
+        collector._branch_relations = relations
+    return relations
+
+
+def _branch_lacks_table(collector, related_model):
+    """
+    In a branch, whether the deletion must skip *related_model*'s table because the branch's
+    schema doesn't match it.
+
+    Only main's custom object classes are registered, so the relations a deletion follows can
+    be main's, for a type or field the branch doesn't have, or has changed.  Through the search
+    path, a table the branch lacks is main's: the deletion, and core's change logging, which
+    follows the same relations, would change main's rows.  For such a table, ``delete()`` puts
+    an empty view under its name in the branch's schema (see ``models.shadow_main_tables()``).
+    If the branch has the table but not every column main's class reads, ``delete()`` refuses
+    the deletion, which would otherwise fail on the missing column.
+    """
+    if not (_is_custom_object_model(related_model) or _is_through_model(related_model)):
+        return False
+    table = related_model._meta.db_table
+    columns = {field.column for field in related_model._meta.local_concrete_fields}
+    relkind, own_columns = _branch_relations(collector).get(table, (None, set()))
+    missing = columns - own_columns
+    if relkind == 'r':
+        if missing:
+            collector.__dict__.setdefault('_branch_schema_conflicts', {})[table] = (related_model, sorted(missing))
+            return True
+        return False
+    # No table, or a view made earlier: an empty one, or one under a renamed through table's old
+    # name, whose rows the custom objects' own deletion handles.  An empty one missing a column
+    # main has added since is replaced.
+    if relkind is None or missing:
+        collector.__dict__.setdefault('_branch_shadows', {})[table] = related_model
+    return True
+
+
+def _prepare_branch_deletion(collector):
+    """Refuse or prepare a branch's deletion, as ``_branch_lacks_table()`` found."""
+    conflicts = collector.__dict__.get('_branch_schema_conflicts')
+    if conflicts:
+        from netbox_custom_objects.models import BranchSchemaDiffers
+
+        raise BranchSchemaDiffers(conflicts)
+    shadows = collector.__dict__.get('_branch_shadows')
+    if shadows:
+        from netbox_custom_objects.models import shadow_main_tables
+
+        shadow_main_tables(connections[collector.using], shadows)
 
 
 class _BranchThroughRows:
@@ -219,6 +290,7 @@ def _check_protection_first(real_delete):
 
         self._polymorphic_on_delete_prepared = True
         if self.using != DEFAULT_DB_ALIAS:
+            _prepare_branch_deletion(self)
             objects = {
                 model: {obj.pk for obj in objs} for model, objs in self.data.items() if _is_custom_object_model(model)
             }

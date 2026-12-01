@@ -286,9 +286,31 @@ def _shadow_dropped_through(conn, table_names):
             )
 
 
+def shadow_main_tables(conn, models_by_table):
+    """In a branch, put an empty view under the name of each table that main's class in
+    *models_by_table* uses and the branch lacks, with that class's columns.
+
+    As in ``_shadow_dropped_through()``, the relations Django follows for a deletion are main's,
+    and without the name in the branch's schema the search path resolves it to main's table.
+    An earlier view missing a column main has since added is replaced.  Creating the table, e.g.
+    when a sync creates the type in the branch, drops the view first.
+    """
+    if conn.alias == DEFAULT_DB_ALIAS:
+        return
+    with conn.cursor() as cursor:
+        for table_name, model in models_by_table.items():
+            columns = ', '.join(
+                f'NULL::{field.db_type(conn)} AS {conn.ops.quote_name(field.column)}'
+                for field in model._meta.local_concrete_fields
+            )
+            table = _qualified_name(conn, cursor, table_name)
+            cursor.execute(f'DROP VIEW IF EXISTS {table}')
+            cursor.execute(f'CREATE VIEW {table} AS SELECT {columns} WHERE false')
+
+
 def _drop_through_view(conn, name):
-    """In a branch, drop a view made by ``_alias_old_through()`` or ``_shadow_dropped_through()``
-    under *name*, so a through table can be created or renamed to that name.
+    """In a branch, drop a view made by ``_alias_old_through()``, ``_shadow_dropped_through()``
+    or ``shadow_main_tables()`` under *name*, so a table can be created or renamed to that name.
     """
     if conn.alias == DEFAULT_DB_ALIAS:
         return
@@ -470,6 +492,23 @@ def _get_schema_connection():
 
 class SchemaChangeRefused(AbortRequest):
     """A type, field or constraint change refused in a branch, as its model is exempt from branching."""
+
+
+class BranchSchemaDiffers(AbortRequest):
+    """A deletion in a branch refused, as a branch table lacks columns main's definition of its type uses."""
+
+    def __init__(self, conflicts):
+        """*conflicts* maps table names to ``(model, missing columns)``."""
+        details = '; '.join(
+            f'{model._meta.verbose_name} ({", ".join(columns)})' for model, columns in conflicts.values()
+        )
+        super().__init__(
+            _(
+                "This can't be deleted in this branch: deleting it follows main's definition of "
+                "custom object types whose tables in the branch don't have these columns: {details}. "
+                "Sync the branch, or delete it once the branch's changes to those types are merged."
+            ).format(details=details)
+        )
 
 
 class TypeReferencedInBranches(AbortRequest):
@@ -3058,6 +3097,7 @@ class CustomObjectType(NetBoxModel):
         self.object_type.save()
 
         with _get_schema_connection().schema_editor() as schema_editor:
+            _drop_through_view(schema_editor.connection, model._meta.db_table)
             schema_editor.create_model(model)
 
         self._store_base_column_snapshot(model)
