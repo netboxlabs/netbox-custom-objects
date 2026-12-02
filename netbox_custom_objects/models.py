@@ -519,9 +519,11 @@ class BranchSchemaDiffers(AbortRequest):
         )
         if syncing:
             message = _(
-                "A deletion from main can't be applied in this branch yet: it follows main's current "
-                "definition of custom object types whose tables in the branch don't have these columns: "
-                '{details}. This happens when main changed those types after the deletion.'
+                "A deletion from main can't be applied in this branch: objects in the branch refer to "
+                "what it deletes, and it follows main's current definition of their custom object types, "
+                "whose tables in the branch don't have these columns: {details}. This happens when main "
+                'changed those types after the deletion. The branch can be merged without syncing, or '
+                "main's changes to those types undone."
             )
         else:
             message = _(

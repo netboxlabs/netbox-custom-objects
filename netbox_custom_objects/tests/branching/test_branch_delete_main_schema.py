@@ -23,6 +23,7 @@ from netbox_custom_objects.models import (
 )
 
 from .base import HAS_BRANCHING, BranchingTestBase, _make_request, _provision_branch, _TestBase
+from .test_exempt_models import OLD_DOCS_MODELS, _exempt
 
 if HAS_BRANCHING:
     from netbox_branching.utilities import activate_branch
@@ -189,11 +190,79 @@ class BranchDeleteWithMainSchemaTestCase(BranchingTestBase, _TestBase):
         branch = _provision_branch('Branch', 'iterative', self.user)
         with event_tracking(self.request):
             Site.objects.get(pk=self.site.pk).delete()
+            notes = CustomObjectTypeField.objects.create(custom_object_type=cot, name='notes', type='text')
+        self._model(cot)
+
+        for _attempt in range(2):
+            with self.assertRaisesMessage(BranchSchemaDiffers, "can't be applied in this branch"):
+                branch.sync(user=self.user, commit=True)
+
+        # Undoing main's change to the type lets the sync through.
+        with event_tracking(self.request):
+            CustomObjectTypeField.objects.get(pk=notes.pk).delete()
+        self._model(cot)
+        branch.sync(user=self.user, commit=True)
+        with activate_branch(branch):
+            self.assertFalse(Site.objects.filter(pk=self.site.pk).exists())
+            self.assertIsNone(self._model(cot).objects.get(name='holder-1').site_id)
+
+    def test_sync_replaying_deletion_nothing_in_branch_refers_to(self):
+        with event_tracking(self.request):
+            cot = self._create_type()
+            self._add_site_field(cot, 'set_null')
+            self._model(cot).objects.create(name='holder-1', site=self.other_site)
+        branch = _provision_branch('Branch', 'iterative', self.user)
+        with event_tracking(self.request):
+            Site.objects.get(pk=self.site.pk).delete()
             CustomObjectTypeField.objects.create(custom_object_type=cot, name='notes', type='text')
         self._model(cot)
 
-        with self.assertRaisesMessage(BranchSchemaDiffers, "can't be applied in this branch yet"):
-            branch.sync(user=self.user, commit=True)
+        branch.sync(user=self.user, commit=True)
+        with activate_branch(branch):
+            self.assertFalse(Site.objects.filter(pk=self.site.pk).exists())
+            self.assertEqual(self._model(cot).objects.get(name='holder-1').site_id, self.other_site.pk)
+
+    def test_sync_replaying_deletion_through_multiobject_field_main_followed_by_field_change(self):
+        with event_tracking(self.request):
+            cot = self._create_type()
+            CustomObjectTypeField.objects.create(
+                custom_object_type=cot, name='sites', type='multiobject', related_object_type=self.site_ot
+            )
+            self._model(cot).objects.create(name='holder-1').sites.set([self.site, self.other_site])
+        branch = _provision_branch('Branch', 'iterative', self.user)
+        with event_tracking(self.request):
+            Site.objects.get(pk=self.site.pk).delete()
+            CustomObjectTypeField.objects.create(custom_object_type=cot, name='notes', type='text')
+        self._model(cot)
+
+        # The sync isn't logged, so it reads only the through rows, which match main's.
+        branch.sync(user=self.user, commit=True)
+        with activate_branch(branch):
+            self.assertEqual(list(self._model(cot).objects.get(name='holder-1').sites.all()), [self.other_site])
+
+    def test_type_created_in_main_after_branch_with_exempt_definitions(self):
+        self.enterContext(_exempt(OLD_DOCS_MODELS))
+        # netbox-branching sets the object types' features from exempt_models at startup, and
+        # provisioning copies only the tables of those with the branching feature.
+        for label in OLD_DOCS_MODELS:
+            app_label, model = label.split('.')
+            object_type = ObjectType.objects.get(app_label=app_label, model=model)
+            ObjectType.objects.filter(pk=object_type.pk).update(
+                features=[feature for feature in object_type.features if feature != 'branching']
+            )
+        branch = _provision_branch('Exempt Branch', 'iterative', self.user)
+        with event_tracking(self.request):
+            cot = self._create_type()
+            self._add_site_field(cot, 'set_null')
+            self._model(cot).objects.create(name='holder-1', site=self.other_site)
+
+        # With the type's definition exempt, the branch reads and writes main's table for it.
+        self._delete_site_in(branch)
+        with activate_branch(branch), event_tracking(_make_request(self.user)):
+            model = self._model(cot)
+            self.assertEqual(list(model.objects.values_list('name', flat=True)), ['holder-1'])
+            model.objects.create(name='holder-2')
+        self.assertEqual(sorted(self._model(cot).objects.values_list('name', flat=True)), ['holder-1', 'holder-2'])
 
     def test_shadow_view_made_once(self):
         with event_tracking(self.request):
