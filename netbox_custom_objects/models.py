@@ -269,25 +269,40 @@ def _alias_old_through(conn, old_through, new_through):
         cursor.execute(f'CREATE VIEW {old} AS SELECT * FROM {new}')
 
 
-def _share_main_id_sequence(conn, table_name):
-    """In a branch, number a table just created there from main's id sequence, if main has it.
+def _share_main_id_sequence(conn, table_name, dry_run=False):
+    """In a branch, number *table_name* from main's id sequence, if main has the table.
 
     Main's rows reach a branch, and a branch's reach main, with their ids.  A table created by
     a sync (for a type main created after the branch) would otherwise number new rows from 1,
     colliding with the ids main hands out, at the next create in the branch or at merge.
-    Provisioning does the same for the tables it copies.
+    Provisioning does the same for the tables it copies, which this leaves alone.
+
+    A table a sync created before this was done may hold rows numbered from its own sequence:
+    main's sequence first moves past them.  Returns whether the table was (or, with
+    *dry_run*, would be) changed.
     """
     if conn.alias == DEFAULT_DB_ALIAS:
-        return
+        return False
     with connections[DEFAULT_DB_ALIAS].cursor() as cursor:
         cursor.execute("SELECT pg_get_serial_sequence(to_regclass(%s)::text, 'id')", [table_name])
         sequence = cursor.fetchone()[0]
     if not sequence:
-        return
+        return False
     with conn.cursor() as cursor:
         table = _qualified_name(conn, cursor, table_name)
+        cursor.execute("SELECT pg_get_serial_sequence(%s, 'id')", [table])
+        own_sequence = cursor.fetchone()[0]
+        if not own_sequence or dry_run:
+            return bool(own_sequence)
+        cursor.execute(
+            'SELECT setval(%s, used) FROM ('
+            f'SELECT GREATEST(pg_sequence_last_value(%s::regclass), (SELECT max(id) FROM {table})) AS used'
+            ') s WHERE used > COALESCE(pg_sequence_last_value(%s::regclass), 0)',
+            [sequence, own_sequence, sequence],
+        )
         cursor.execute(f'ALTER TABLE {table} ALTER COLUMN id DROP IDENTITY IF EXISTS')
         cursor.execute(f'ALTER TABLE {table} ALTER COLUMN id SET DEFAULT nextval(%s)', [sequence])
+    return True
 
 
 def _continue_branch_id_sequence(conn, table_name):
@@ -312,20 +327,6 @@ def _continue_branch_id_sequence(conn, table_name):
             "pg_sequence_last_value(pg_get_serial_sequence(to_regclass(%s)::text, 'id')::regclass) AS last"
             ') s WHERE seq IS NOT NULL AND last IS NOT NULL',
             [table_name, branch_table],
-        )
-
-
-def _advance_id_sequence(conn, table_name, pk):
-    """Move *table_name*'s own id sequence past *pk*, the id of a row inserted with it.
-
-    PostgreSQL doesn't advance a sequence for an explicit id.  A table that shares main's
-    sequence (see ``_share_main_id_sequence()``) doesn't own it, and is left alone.
-    """
-    with conn.cursor() as cursor:
-        cursor.execute(
-            'SELECT setval(seq, %s) FROM (SELECT pg_get_serial_sequence(%s, %s)::regclass AS seq) s '
-            'WHERE seq IS NOT NULL AND %s > COALESCE(pg_sequence_last_value(seq), 0)',
-            [pk, table_name, 'id', pk],
         )
 
 
@@ -1568,9 +1569,6 @@ class CustomObject(
                     obj.__dict__.setdefault('_pending_polymorphic_m2m_rows', {}).update(poly_m2m_data)
                 models.Model.save_base(obj, using=_using, raw=True)
                 obj_pk = obj.pk  # captures auto-assigned PK
-                if pk is not None:
-                    # E.g. a merge into a table the merge itself created.
-                    _advance_id_sequence(connections[_using], table_name, obj_pk)
                 # Re-apply M2M relations.  A field's through table can be missing from
                 # this schema (squash ordering — the field's own CREATE replays later);
                 # check first, as in a branch a query for it would fall through to
