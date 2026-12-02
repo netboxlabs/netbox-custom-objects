@@ -484,6 +484,19 @@ _deferred_co_field_data: contextvars.ContextVar[dict | None] = contextvars.Conte
     '_deferred_co_field_data', default=None
 )
 
+# The classes get_model() is building in this context, by (cot_id, branch_id), until each is
+# cached.  A relation to one of them resolves to it (see resolve_context_target()), and its type
+# isn't built again meanwhile, e.g. for two types that relate to each other.
+_models_in_generation: contextvars.ContextVar[dict | None] = contextvars.ContextVar(
+    '_models_in_generation', default=None
+)
+
+
+def model_in_generation(cot_id, branch_id):
+    """The class get_model() is building for (cot_id, branch_id) in this context, or None."""
+    return (_models_in_generation.get() or {}).get((cot_id, branch_id))
+
+
 # Sidecar key listing polymorphic-M2M fields in a serialized CO dict, as
 # ``[{'name': ..., 'pk': ...}, ...]``.  ``pk`` lets the squash dependency
 # resolver in ``branching.py`` produce a CO → field CREATE edge without
@@ -2315,6 +2328,53 @@ class CustomObjectType(NetBoxModel):
         return cache_entry[1] if cache_entry else None
 
     @classmethod
+    def get_current_cached_model(cls, custom_object_type_id, branch_id, current_timestamp):
+        """
+        Return the cached model if its timestamp is current and its registration
+        has not been rolled back, otherwise return None.
+
+        The caller must hold `_global_lock`.
+        """
+        cached, cached_timestamp = cls._model_cache.get((custom_object_type_id, branch_id), (None, None))
+        if (
+            cached is not None
+            and cached_timestamp
+            and cached_timestamp == current_timestamp
+            and not _registration_rolled_back(cached)
+        ):
+            return cached
+        return None
+
+    def _should_install_inbound_accessor(self, inbound_field, owner_model, branch_id):
+        """Return whether a current source model should provide an inbound reverse accessor.
+
+        *inbound_field* is annotated with its type's ``owner_cache_timestamp``.  The caller
+        must hold ``_global_lock``.
+        """
+        # Self-referential accessors are installed during model generation.
+        if inbound_field.custom_object_type_id == self.id:
+            return False
+        current = self.get_current_cached_model(
+            inbound_field.custom_object_type_id, branch_id, inbound_field.owner_cache_timestamp
+        )
+        return current is not None and current is owner_model
+
+    @classmethod
+    def _evict_models_cached_since(cls, cached_before):
+        """
+        Evict the models cached since *cached_before*, a copy of `_model_cache`.
+
+        Their registered classes are no longer reused either.  The caller must hold
+        `_global_lock`.
+        """
+        for key, entry in list(cls._model_cache.items()):
+            if cached_before.get(key) is not entry:
+                del cls._model_cache[key]
+                cls._through_model_cache.pop(key, None)
+                entry[0]._built_cache_timestamp = None
+        apps.get_models.cache_clear()
+
+    @classmethod
     def is_model_cached(cls, custom_object_type_id, branch_id=None):
         """True if a model is cached for (cot, branch)."""
         return (custom_object_type_id, branch_id) in cls._model_cache
@@ -2742,6 +2802,10 @@ class CustomObjectType(NetBoxModel):
         :rtype: Model
         """
         branch_id = self._active_branch_id()
+        # Other types whose reverse accessors this model needs once it's built.
+        outdated_sources = set()
+        # Other types whose cached models are repointed to this model.
+        repointed_sources = set()
 
         # Lock guards the cache check, not the miss → re-cache window.  Two
         # threads can regenerate the same (cot_id, branch_id) in parallel;
@@ -2750,18 +2814,14 @@ class CustomObjectType(NetBoxModel):
         outdated_entry = False
         with self._global_lock:
             if self.is_model_cached(self.id, branch_id) and not no_cache:
-                cached_timestamp = self.get_cached_timestamp(self.id, branch_id)
-                model = self.get_cached_model(self.id, branch_id)
-                if (
-                    cached_timestamp
-                    and self.cache_timestamp
-                    and cached_timestamp == self.cache_timestamp
-                    and not _registration_rolled_back(model)
-                ):
+                model = self.get_current_cached_model(self.id, branch_id, self.cache_timestamp)
+                if model is not None:
                     # registry["search"] is global, not per-branch — re-bind so
                     # post_save's search-cache handler sees this context's fields.
                     self.register_custom_object_search_index(model)
                     return model
+                model = self.get_cached_model(self.id, branch_id)
+                cached_timestamp = self.get_cached_timestamp(self.id, branch_id)
                 outdated_entry = bool(cached_timestamp) and not _registration_rolled_back(model)
 
         # Either the cached model or this instance is out of date.  If it's this instance,
@@ -2825,6 +2885,10 @@ class CustomObjectType(NetBoxModel):
             # Branch context this class was built for (None for main); lets a
             # branch-side delete tell its own registrations from main's.
             '_context_branch_id': branch_id,
+            # The type's cache_timestamp this class was built from, to tell whether the
+            # class registered for the type is current.  Set once the class is cached, so
+            # the class of a failed or partial build is never reused.
+            '_built_cache_timestamp': None,
         }
 
         # Pass the generating models set to field generation
@@ -2902,136 +2966,207 @@ class CustomObjectType(NetBoxModel):
             finally:
                 TM.post_through_setup = original_post_through_setup
 
-        # Suppress clear_cache() through the _model_cache write so a re-entrant
-        # get_model() inside register_model → clear_cache → get_models() can hit
-        # the cache instead of recursing into another generation.
-        with _suppress_clear_cache():
-            # Main's class is the canonical registration in apps.all_models;
-            # branch's class is cached only.  Without this, content_type.model_class()
-            # would return a class with the wrong column set across contexts.
-            model_key = model_name.lower()
-            if branch_id is None:
-                if model_key in apps.all_models[APP_LABEL]:
-                    del apps.all_models[APP_LABEL][model_key]
-                apps.register_model(APP_LABEL, model)
-            else:
-                main_class = self.get_cached_model(self.id, branch_id=None)
-                if main_class is not None:
-                    apps.all_models[APP_LABEL][model_key] = main_class
-                # Else: branch class stays registered until main is generated —
-                # self-healing on the next main-context get_model() call.
-
-            # _after_model_generation registers through models in
-            # _through_model_cache and mutates apps.all_models; hold the lock so
-            # concurrent get_model() calls for the same (cot_id, branch_id) can't
-            # interleave their through-model registrations.
-            with self._global_lock:
-                # Remove stale accessors first so polymorphic fields can reuse their names.
-                partial = skip_object_fields or skip_cot_object_fields
+        # Until it's cached, relations to this type in this context resolve to this class.
+        token = None
+        if not (skip_object_fields or skip_cot_object_fields):
+            token = _models_in_generation.set({**(_models_in_generation.get() or {}), (self.id, branch_id): model})
+        try:
+            # Suppress clear_cache() through the _model_cache write so a re-entrant
+            # get_model() inside register_model → clear_cache → get_models() can hit
+            # the cache instead of recursing into another generation.
+            with _suppress_clear_cache():
+                # Main's class is the canonical registration in apps.all_models;
+                # branch's class is cached only.  Without this, content_type.model_class()
+                # would return a class with the wrong column set across contexts.
+                model_key = model_name.lower()
                 if branch_id is None:
-                    self._update_reverse_accessors(model, partial=partial)
-                else:
-                    self._update_branch_reverse_accessors(model, branch_id, partial=partial)
-
-                self._after_model_generation(attrs, model)
-
-                # _after_model_generation() can trigger a re-entrant get_model() for this
-                # same (cot_id, branch_id) -- e.g. a polymorphic field's
-                # related_object_types.all() rebuilding the relation tree and re-entering
-                # get_models() before the reentrancy guard is set -- which re-registers a
-                # different class under this key. Re-assert this call's own class so
-                # apps.all_models matches _model_cache and the return value below.
-                if branch_id is None and apps.all_models[APP_LABEL].get(model_key) is not model:
                     if model_key in apps.all_models[APP_LABEL]:
                         del apps.all_models[APP_LABEL][model_key]
                     apps.register_model(APP_LABEL, model)
+                else:
+                    main_class = self.get_cached_model(self.id, branch_id=None)
+                    if main_class is not None:
+                        apps.all_models[APP_LABEL][model_key] = main_class
+                    # Else: branch class stays registered until main is generated —
+                    # self-healing on the next main-context get_model() call.
 
-                # When this COT's model is regenerated (cache miss), non-polymorphic through
-                # models owned by OTHER COTs that point to this COT as their M2M target keep
-                # their target FK stale (pointing at the old model class).  Django's deletion
-                # collector finds those through FKs in the new model's related_objects and
-                # raises ValueError: "Cannot query X: Must be OldModel instance."
-                # Fix: walk all inbound non-polymorphic multiobject fields and patch the
-                # through model's target FK to the freshly generated model class.
-                # (Same pattern as the existing fix for polymorphic source FKs above at
-                # _after_model_generation lines 526-531.)
-                for inbound_field in CustomObjectTypeField.objects.filter(
-                    related_object_type_id=self.object_type_id,
-                    type=CustomFieldTypeChoices.TYPE_MULTIOBJECT,
-                    is_polymorphic=False,
-                ).iterator():
-                    # Patch only this branch context's classes; apps.all_models holds main's.
-                    through_model = CustomObjectType.get_cached_through_model(
-                        inbound_field.custom_object_type_id, inbound_field.through_model_name, branch_id
-                    )
-                    if through_model is None:
-                        continue
-                    try:
-                        target_field = through_model._meta.get_field('target')
-                    except FieldDoesNotExist:
-                        continue
-                    target_field.remote_field.model = model
-                    target_field.related_model = model
-                    # path_infos is a @cached_property on ForeignKey (see Django's
-                    # related.py). Clear it so the path is rebuilt using the updated
-                    # remote_field.model; stale cached path_infos would make Django's
-                    # deletion collector compare obj against the old model class and
-                    # raise ValueError: "Cannot query X: Must be OldModel instance."
-                    target_field.__dict__.pop('path_infos', None)
-                    target_field.__dict__.pop('reverse_path_infos', None)
+                # _after_model_generation registers through models in
+                # _through_model_cache and mutates apps.all_models; hold the lock so
+                # concurrent get_model() calls for the same (cot_id, branch_id) can't
+                # interleave their through-model registrations.
+                with self._global_lock:
+                    # Remove stale accessors first so polymorphic fields can reuse their names.
+                    partial = skip_object_fields or skip_cot_object_fields
+                    if branch_id is None:
+                        self._update_reverse_accessors(model, partial=partial)
+                    else:
+                        self._update_branch_reverse_accessors(model, branch_id, partial=partial)
 
-                    # The owning COT's cached model holds the M2M field itself, which must
-                    # agree with the through model's target; otherwise Django can't build the
-                    # join and filtering on the field fails.
-                    owner_model = CustomObjectType.get_cached_model(inbound_field.custom_object_type_id, branch_id)
-                    if owner_model is None:
-                        continue
-                    m2m_field = next(
-                        (f for f in owner_model._meta.local_many_to_many if f.name == inbound_field.name),
-                        None,
-                    )
-                    if m2m_field is None:
-                        continue
-                    m2m_field.remote_field.model = model
-                    m2m_field.related_model = model
-                    m2m_field.__dict__.pop('path_infos', None)
-                    m2m_field.__dict__.pop('reverse_path_infos', None)
+                    self._after_model_generation(attrs, model)
 
-                # Same staleness problem exists for direct FK fields (TYPE_OBJECT):
-                # when this COT is regenerated, any cached model for another COT that
-                # holds a LazyForeignKey pointing here still references the old class.
-                # Walk inbound non-polymorphic object fields and patch them too.
-                for inbound_fk_field in CustomObjectTypeField.objects.filter(
-                    related_object_type_id=self.object_type_id,
-                    type=CustomFieldTypeChoices.TYPE_OBJECT,
-                    is_polymorphic=False,
-                ).iterator():
-                    owner_model = CustomObjectType.get_cached_model(inbound_fk_field.custom_object_type_id, branch_id)
-                    if owner_model is None:
-                        continue
-                    # Use local_fields list — avoids _relation_tree → get_models() recursion.
-                    fk_field = next(
-                        (f for f in owner_model._meta.local_fields if f.name == inbound_fk_field.name),
-                        None,
-                    )
-                    if fk_field is None:
-                        continue
-                    fk_field.remote_field.model = model
-                    fk_field.related_model = model
-                    fk_field.to = model
-                    fk_field.__dict__.pop('path_infos', None)
-                    fk_field.__dict__.pop('reverse_path_infos', None)
-                    # The reverse accessor goes with it, onto the new class.
-                    fk_field.contribute_to_related_class(model, fk_field.remote_field)
+                    # _after_model_generation() can trigger a re-entrant get_model() for this
+                    # same (cot_id, branch_id) -- e.g. a polymorphic field's
+                    # related_object_types.all() rebuilding the relation tree and re-entering
+                    # get_models() before the reentrancy guard is set -- which re-registers a
+                    # different class under this key. Re-assert this call's own class so
+                    # apps.all_models matches _model_cache and the return value below.
+                    if branch_id is None and apps.all_models[APP_LABEL].get(model_key) is not model:
+                        if model_key in apps.all_models[APP_LABEL]:
+                            del apps.all_models[APP_LABEL][model_key]
+                        apps.register_model(APP_LABEL, model)
 
-                # Only cache fully-generated models.  Models generated with
-                # skip_object_fields=True or skip_cot_object_fields=True omit FK
-                # fields to other COTs; caching them would permanently hide those
-                # fields if a dependent COT triggers generation before this one in
-                # the startup loop (issue #408), or after a migrate-time call (#637).
-                if not (skip_object_fields or skip_cot_object_fields):
-                    self._model_cache[(self.id, branch_id)] = (model, self.cache_timestamp)
-                _mark_registered_in_transaction(model)
+                    # When this COT's model is regenerated (cache miss), non-polymorphic through
+                    # models owned by OTHER COTs that point to this COT as their M2M target keep
+                    # their target FK stale (pointing at the old model class).  Django's deletion
+                    # collector finds those through FKs in the new model's related_objects and
+                    # raises ValueError: "Cannot query X: Must be OldModel instance."
+                    # Fix: walk all inbound non-polymorphic multiobject fields and patch the
+                    # through model's target FK to the freshly generated model class.
+                    # (Same pattern as the existing fix for polymorphic source FKs above at
+                    # _after_model_generation lines 526-531.)
+                    for inbound_field in (
+                        CustomObjectTypeField.objects.filter(
+                            related_object_type_id=self.object_type_id,
+                            type=CustomFieldTypeChoices.TYPE_MULTIOBJECT,
+                            is_polymorphic=False,
+                        )
+                        .annotate(owner_cache_timestamp=F('custom_object_type__cache_timestamp'))
+                        .iterator()
+                    ):
+                        owner_model = CustomObjectType.get_cached_model(inbound_field.custom_object_type_id, branch_id)
+                        install_accessor = self._should_install_inbound_accessor(inbound_field, owner_model, branch_id)
+                        # Only a Multi-object field with a related_name has a reverse accessor.  A type
+                        # being built resolves its relation to this class and installs the accessor.
+                        if (
+                            not install_accessor
+                            and inbound_field.custom_object_type_id != self.id
+                            and inbound_field.related_name
+                            and model_in_generation(inbound_field.custom_object_type_id, branch_id) is None
+                        ):
+                            outdated_sources.add(inbound_field.custom_object_type_id)
+                        # Patch only this branch context's classes; apps.all_models holds main's.
+                        through_model = CustomObjectType.get_cached_through_model(
+                            inbound_field.custom_object_type_id, inbound_field.through_model_name, branch_id
+                        )
+                        if through_model is None and owner_model is not None:
+                            # A registered class reused for this context (see resolve_context_target())
+                            # has its through model on its field, but not in the through cache.
+                            owner_m2m_field = next(
+                                (f for f in owner_model._meta.local_many_to_many if f.name == inbound_field.name),
+                                None,
+                            )
+                            if owner_m2m_field is not None:
+                                through_model = owner_m2m_field.remote_field.through
+                        if through_model is None:
+                            continue
+                        try:
+                            target_field = through_model._meta.get_field('target')
+                        except FieldDoesNotExist:
+                            continue
+                        target_field.remote_field.model = model
+                        target_field.related_model = model
+                        # path_infos is a @cached_property on ForeignKey (see Django's
+                        # related.py). Clear it so the path is rebuilt using the updated
+                        # remote_field.model; stale cached path_infos would make Django's
+                        # deletion collector compare obj against the old model class and
+                        # raise ValueError: "Cannot query X: Must be OldModel instance."
+                        target_field.__dict__.pop('path_infos', None)
+                        target_field.__dict__.pop('reverse_path_infos', None)
+
+                        # The owning COT's cached model holds the M2M field itself, which must
+                        # agree with the through model's target; otherwise Django can't build the
+                        # join and filtering on the field fails.
+                        if owner_model is None:
+                            continue
+                        m2m_field = next(
+                            (f for f in owner_model._meta.local_many_to_many if f.name == inbound_field.name),
+                            None,
+                        )
+                        if m2m_field is None:
+                            continue
+                        if inbound_field.custom_object_type_id != self.id:
+                            repointed_sources.add(inbound_field.custom_object_type_id)
+                        m2m_field.remote_field.model = model
+                        m2m_field.related_model = model
+                        m2m_field.__dict__.pop('path_infos', None)
+                        m2m_field.__dict__.pop('reverse_path_infos', None)
+                        # The reverse accessor goes with it, onto the new class.
+                        if install_accessor:
+                            m2m_field.contribute_to_related_class(model, m2m_field.remote_field)
+
+                    # Same staleness problem exists for direct FK fields (TYPE_OBJECT):
+                    # when this COT is regenerated, any cached model for another COT that
+                    # holds a LazyForeignKey pointing here still references the old class.
+                    # Walk inbound non-polymorphic object fields and patch them too.
+                    for inbound_fk_field in (
+                        CustomObjectTypeField.objects.filter(
+                            related_object_type_id=self.object_type_id,
+                            type=CustomFieldTypeChoices.TYPE_OBJECT,
+                            is_polymorphic=False,
+                        )
+                        .annotate(owner_cache_timestamp=F('custom_object_type__cache_timestamp'))
+                        .iterator()
+                    ):
+                        owner_model = CustomObjectType.get_cached_model(
+                            inbound_fk_field.custom_object_type_id, branch_id
+                        )
+                        install_accessor = self._should_install_inbound_accessor(
+                            inbound_fk_field, owner_model, branch_id
+                        )
+                        if (
+                            not install_accessor
+                            and inbound_fk_field.custom_object_type_id != self.id
+                            and model_in_generation(inbound_fk_field.custom_object_type_id, branch_id) is None
+                        ):
+                            outdated_sources.add(inbound_fk_field.custom_object_type_id)
+                        if owner_model is None:
+                            continue
+                        # Use local_fields list — avoids _relation_tree → get_models() recursion.
+                        fk_field = next(
+                            (f for f in owner_model._meta.local_fields if f.name == inbound_fk_field.name),
+                            None,
+                        )
+                        if fk_field is None:
+                            continue
+                        if inbound_fk_field.custom_object_type_id != self.id:
+                            repointed_sources.add(inbound_fk_field.custom_object_type_id)
+                        fk_field.remote_field.model = model
+                        fk_field.related_model = model
+                        fk_field.to = model
+                        fk_field.__dict__.pop('path_infos', None)
+                        fk_field.__dict__.pop('reverse_path_infos', None)
+                        # The reverse accessor goes with it, onto the new class.
+                        if install_accessor:
+                            fk_field.contribute_to_related_class(model, fk_field.remote_field)
+
+                    # Regenerate missing or outdated source models to install their
+                    # reverse accessors on this model.  Done before it's cached, so no other
+                    # thread gets it without them, and it stays uncached if one fails.
+                    if outdated_sources and not (skip_object_fields or skip_cot_object_fields):
+                        cached_before = dict(self._model_cache)
+                        try:
+                            for source in CustomObjectType.objects.filter(pk__in=outdated_sources):
+                                source.get_model()
+                        except BaseException:
+                            # Sources built before the failure, and cached ones repointed above,
+                            # relate to this incomplete class.
+                            for source_id in repointed_sources:
+                                cached_before.pop((source_id, branch_id), None)
+                            self._evict_models_cached_since(cached_before)
+                            raise
+
+                    # Only cache fully-generated models.  Models generated with
+                    # skip_object_fields=True or skip_cot_object_fields=True omit FK
+                    # fields to other COTs; caching them would permanently hide those
+                    # fields if a dependent COT triggers generation before this one in
+                    # the startup loop (issue #408), or after a migrate-time call (#637).
+                    if not (skip_object_fields or skip_cot_object_fields):
+                        self._model_cache[(self.id, branch_id)] = (model, self.cache_timestamp)
+                        model._built_cache_timestamp = self.cache_timestamp
+                    _mark_registered_in_transaction(model)
+        finally:
+            if token is not None:
+                _models_in_generation.reset(token)
 
         apps.clear_cache()
         ContentType.objects.clear_cache()

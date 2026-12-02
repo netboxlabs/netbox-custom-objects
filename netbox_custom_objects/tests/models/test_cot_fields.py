@@ -2,20 +2,29 @@
 Tests for the CustomObjectTypeField model.
 """
 
+from unittest import mock
+
 from django.apps import apps as django_apps
 from django.core.exceptions import ValidationError
 from django.db import transaction
 from django.db.utils import ProgrammingError
 from django.test import TestCase, tag
 from django.urls import reverse
+from django.utils import timezone
 
 from core.models import ManagedFile, ObjectType
 from dcim.models import Site
 from extras.models import CustomFieldChoiceSet, ScriptModule
+from netbox_custom_objects import models as models_module
 from netbox_custom_objects.api.serializers import get_serializer_class
 from netbox_custom_objects.constants import APP_LABEL
 from netbox_custom_objects.field_types import PolymorphicObjectReverseDescriptor
-from netbox_custom_objects.models import CustomObjectType, CustomObjectTypeField, _reverse_accessors
+from netbox_custom_objects.models import (
+    CustomObjectType,
+    CustomObjectTypeField,
+    _reverse_accessors,
+    model_in_generation,
+)
 
 from ..base import CustomObjectsTestCase
 
@@ -1004,6 +1013,239 @@ class RelatedNameTestCase(CustomObjectsTestCase, TestCase):
         backup = slb_model.objects.get(pk=backup.pk)
         self.assertEqual(list(backup.primaries.values_list('pk', flat=True)), [primary.pk])
 
+    def _rebuild_after_renaming_another_field(self, notes):
+        """Rename *notes*, then rebuild while the previous class is still cached, as the rename does."""
+        notes = CustomObjectTypeField.objects.get(pk=notes.pk)
+        notes.name = f'{notes.name}_renamed'
+        notes.save()
+        return CustomObjectType.objects.get(pk=self.slb_cot.pk).get_model(no_cache=True)
+
+    def test_self_referential_object_reverse_accessor_after_model_regeneration(self):
+        """The reverse accessor of an Object field to its own type is the rebuilt class's."""
+        self.create_custom_object_type_field(
+            self.slb_cot,
+            name='backup',
+            type='object',
+            related_object_type=self.slb_object_type,
+            related_name='primary_of',
+        )
+        notes = self.create_custom_object_type_field(self.slb_cot, name='notes', type='text')
+        slb_model = self.slb_cot.get_model()
+        backup = slb_model.objects.create(name='SLB-B')
+        primary = slb_model.objects.create(name='SLB-A', backup=backup)
+
+        slb_model = self._rebuild_after_renaming_another_field(notes)
+        primaries = slb_model.objects.get(pk=backup.pk).primary_of.all()
+        self.assertIs(primaries.model, slb_model)
+        self.assertEqual([p.pk for p in primaries], [primary.pk])
+
+    def test_self_referential_multiobject_reverse_accessor_after_model_regeneration(self):
+        """The reverse accessor of a Multi-object field to its own type is the rebuilt class's."""
+        self.create_custom_object_type_field(
+            self.slb_cot,
+            name='backups',
+            type='multiobject',
+            related_object_type=self.slb_object_type,
+            related_name='primaries',
+        )
+        notes = self.create_custom_object_type_field(self.slb_cot, name='notes', type='text')
+        slb_model = self.slb_cot.get_model()
+        backup = slb_model.objects.create(name='SLB-B')
+        primary = slb_model.objects.create(name='SLB-A')
+        primary.backups.add(backup)
+
+        slb_model = self._rebuild_after_renaming_another_field(notes)
+        primaries = slb_model.objects.get(pk=backup.pk).primaries.all()
+        self.assertIs(primaries.model, slb_model)
+        self.assertEqual([p.pk for p in primaries], [primary.pk])
+
+    def _check_reverse_accessor_uses_current_source_model(self, field_type, name, related_name):
+        """Rebuilding the target while the source's cached class is out of date gives the accessor
+        to the source's current class, without loading the source first."""
+        self.create_custom_object_type_field(
+            self.cert_cot,
+            name=name,
+            type=field_type,
+            related_object_type=self.slb_object_type,
+            related_name=related_name,
+        )
+        stale_cert_model = self.cert_cot.get_model()
+        slb_model = self.slb_cot.get_model()
+        slb = slb_model.objects.create(name='SLB-A')
+        cert = stale_cert_model.objects.create(name='cert-1', **({name: slb} if field_type == 'object' else {}))
+        if field_type == 'multiobject':
+            getattr(cert, name).add(slb)
+
+        # As if another worker changed both types: the cached classes are out of date.
+        CustomObjectType.objects.filter(pk__in=[self.cert_cot.pk, self.slb_cot.pk]).update(
+            cache_timestamp=timezone.now()
+        )
+        self.assertIs(CustomObjectType.get_cached_model(self.cert_cot.pk), stale_cert_model)
+        # The target's class is rebuilt before the source's.
+        slb_model = CustomObjectType.objects.get(pk=self.slb_cot.pk).get_model()
+        certificates = getattr(slb_model.objects.get(pk=slb.pk), related_name).all()
+        self.assertIsNot(certificates.model, stale_cert_model)
+        self.assertIs(certificates.model, CustomObjectType.objects.get(pk=self.cert_cot.pk).get_model())
+        self.assertEqual([c.pk for c in certificates], [cert.pk])
+
+    def test_object_reverse_accessor_uses_current_source_model(self):
+        self._check_reverse_accessor_uses_current_source_model('object', 'slb', 'certificate_of')
+
+    def test_multiobject_reverse_accessor_uses_current_source_model(self):
+        self._check_reverse_accessor_uses_current_source_model('multiobject', 'slbs', 'certificates')
+
+    def test_out_of_date_registered_target_class_is_not_reused(self):
+        """A source resolves its target to the current class, not an out-of-date registered one."""
+        self.create_custom_object_type_field(
+            self.cert_cot,
+            name='slbs',
+            type='multiobject',
+            related_object_type=self.slb_object_type,
+            related_name='certificates',
+        )
+        notes = self.create_custom_object_type_field(self.slb_cot, name='notes', type='text')
+        self.cert_cot.get_model()
+        stale_slb_model = self.slb_cot.get_model()
+
+        # As if another worker renamed the field: the registered class keeps the old name.
+        CustomObjectTypeField.objects.filter(pk=notes.pk).update(name='remarks')
+        CustomObjectType.objects.filter(pk=self.slb_cot.pk).update(cache_timestamp=timezone.now())
+        CustomObjectType.clear_model_cache()
+        self.assertIs(django_apps.get_model(APP_LABEL, stale_slb_model.__name__), stale_slb_model)
+
+        cert_model = CustomObjectType.objects.get(pk=self.cert_cot.pk).get_model()
+        slb_model = cert_model._meta.get_field('slbs').related_model
+        self.assertIsNot(slb_model, stale_slb_model)
+        self.assertIn('remarks', [f.name for f in slb_model._meta.fields])
+        self.assertIs(CustomObjectType.objects.get(pk=self.slb_cot.pk).get_model(), slb_model)
+
+    def test_mutually_related_types_built_once_from_empty_cache(self):
+        """Two types related both ways are each built once, and relate to each other's classes."""
+        self.create_custom_object_type_field(
+            self.cert_cot,
+            name='slbs',
+            type='multiobject',
+            related_object_type=self.slb_object_type,
+            related_name='certificates',
+        )
+        self.create_custom_object_type_field(
+            self.slb_cot,
+            name='holder',
+            type='object',
+            related_object_type=ObjectType.objects.get_for_model(self.cert_cot.get_model()),
+            related_name='owned_slbs',
+        )
+        cert_model, slb_model = self.cert_cot.get_model(), self.slb_cot.get_model()
+        cert = cert_model.objects.create(name='cert-1')
+        slb = slb_model.objects.create(name='SLB-A', holder=cert)
+        cert.slbs.add(slb)
+
+        for first, second in ((self.cert_cot, self.slb_cot), (self.slb_cot, self.cert_cot)):
+            with self.subTest(first=first.slug):
+                # As in a worker after both types changed: nothing cached, registered classes out of date.
+                CustomObjectType.objects.filter(pk__in=[self.cert_cot.pk, self.slb_cot.pk]).update(
+                    cache_timestamp=timezone.now()
+                )
+                CustomObjectType.clear_model_cache()
+                with mock.patch(
+                    'netbox_custom_objects.models.generate_model', wraps=models_module.generate_model
+                ) as generate:
+                    CustomObjectType.objects.get(pk=first.pk).get_model()
+                    cert_model = CustomObjectType.objects.get(pk=self.cert_cot.pk).get_model()
+                    slb_model = CustomObjectType.objects.get(pk=self.slb_cot.pk).get_model()
+                built = [call.args[0] for call in generate.call_args_list]
+                self.assertCountEqual(built, [cert_model.__name__, slb_model.__name__])
+
+                self.assertIs(cert_model._meta.get_field('slbs').related_model, slb_model)
+                self.assertIs(slb_model._meta.get_field('holder').related_model, cert_model)
+                certificates = slb_model.objects.get(pk=slb.pk).certificates.all()
+                self.assertIs(certificates.model, cert_model)
+                self.assertEqual([c.pk for c in certificates], [cert.pk])
+                owned = cert_model.objects.get(pk=cert.pk).owned_slbs.all()
+                self.assertIs(owned.model, slb_model)
+                self.assertEqual([s.pk for s in owned], [slb.pk])
+
+    def _build_target_while_source_build_fails(self, cert_current=False):
+        """
+        Relate Certificate and Vault types to SLB, then rebuild SLB while building its out-of-date
+        Vault source fails.  The Certificate source is built before it, or with *cert_current*,
+        stays cached and current.
+
+        Return the Vault type and the class registered for SLB by the failed build.
+        """
+        self.create_custom_object_type_field(
+            self.cert_cot,
+            name='slbs',
+            type='multiobject',
+            related_object_type=self.slb_object_type,
+            related_name='certificates',
+        )
+        vault_cot = self.create_custom_object_type(name='Vault', slug='vault')
+        self.create_custom_object_type_field(vault_cot, name='name', label='Name', type='text', primary=True)
+        self.create_custom_object_type_field(
+            vault_cot,
+            name='slbs',
+            type='multiobject',
+            related_object_type=self.slb_object_type,
+            related_name='vaults',
+        )
+        cots = (self.cert_cot, vault_cot, self.slb_cot)
+        for cot in cots:
+            CustomObjectType.objects.get(pk=cot.pk).get_model()
+        outdated = [vault_cot, self.slb_cot] if cert_current else cots
+        CustomObjectType.objects.filter(pk__in=[cot.pk for cot in outdated]).update(cache_timestamp=timezone.now())
+
+        get_model = CustomObjectType.get_model
+
+        def failing_get_model(cot, *args, **kwargs):
+            if cot.pk == vault_cot.pk:
+                raise RuntimeError('source build failed')
+            return get_model(cot, *args, **kwargs)
+
+        with (
+            mock.patch.object(CustomObjectType, 'get_model', failing_get_model),
+            self.assertRaisesMessage(RuntimeError, 'source build failed'),
+        ):
+            CustomObjectType.objects.get(pk=self.slb_cot.pk).get_model()
+        self.assertFalse(CustomObjectType.is_model_cached(self.slb_cot.pk))
+        self.assertIsNone(model_in_generation(self.slb_cot.pk, None))
+        model_name = self.slb_cot.get_table_model_name(self.slb_cot.pk).lower()
+        return vault_cot, django_apps.all_models[APP_LABEL][model_name]
+
+    def _check_target_rebuilt(self, slb_model, failed_slb_model):
+        """*slb_model* is SLB's new class, with the reverse accessors of both sources."""
+        self.assertIsNot(slb_model, failed_slb_model)
+        self.assertIs(CustomObjectType.objects.get(pk=self.slb_cot.pk).get_model(), slb_model)
+        cert_model = CustomObjectType.objects.get(pk=self.cert_cot.pk).get_model()
+        vault_model = CustomObjectType.objects.get(pk=self.vault_cot.pk).get_model()
+        slb = slb_model.objects.create(name='SLB-A')
+        cert_model.objects.create(name='cert-1').slbs.add(slb)
+        vault_model.objects.create(name='vault-1').slbs.add(slb)
+        for accessor, source_model in (('certificates', cert_model), ('vaults', vault_model)):
+            related = getattr(slb, accessor).all()
+            self.assertIs(related.model, source_model)
+            self.assertEqual(len(related), 1)
+
+    def test_failed_source_build_leaves_target_uncached(self):
+        """Rebuild a failed target when another source resolves it after the error clears."""
+        self.vault_cot, failed_slb_model = self._build_target_while_source_build_fails()
+        vault_model = CustomObjectType.objects.get(pk=self.vault_cot.pk).get_model()
+        self._check_target_rebuilt(vault_model._meta.get_field('slbs').related_model, failed_slb_model)
+
+    def test_failed_source_build_evicts_sources_built_for_target(self):
+        """Evict sources from a failed build and reconnect them to the rebuilt target."""
+        self.vault_cot, failed_slb_model = self._build_target_while_source_build_fails()
+        self.assertFalse(CustomObjectType.is_model_cached(self.cert_cot.pk))
+        cert_model = CustomObjectType.objects.get(pk=self.cert_cot.pk).get_model()
+        self._check_target_rebuilt(cert_model._meta.get_field('slbs').related_model, failed_slb_model)
+
+    def test_failed_source_build_evicts_current_sources_repointed_to_target(self):
+        """Evict a cached, current source repointed to a failed target, and reconnect it to the rebuilt one."""
+        self.vault_cot, failed_slb_model = self._build_target_while_source_build_fails(cert_current=True)
+        self.assertFalse(CustomObjectType.is_model_cached(self.cert_cot.pk))
+        cert_model = CustomObjectType.objects.get(pk=self.cert_cot.pk).get_model()
+        self._check_target_rebuilt(cert_model._meta.get_field('slbs').related_model, failed_slb_model)
+
     def test_multiobject_field_without_related_name_has_no_reverse_accessor(self):
         """Without related_name, a MultiObject field has no reverse accessor on the related model."""
         self.create_custom_object_type_field(
@@ -1295,7 +1537,7 @@ class TargetsCustomObjectTypeTestCase(CustomObjectsTestCase, TestCase):
         source_type = self.create_custom_object_type(name='TargetsPolySource', slug='targets-poly-source')
         field = self.create_custom_object_type_field(
             source_type,
-            name='owner',
+            name='holder',
             type='object',
             is_polymorphic=True,
         )
