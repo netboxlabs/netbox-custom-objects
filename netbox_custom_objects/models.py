@@ -269,6 +269,67 @@ def _alias_old_through(conn, old_through, new_through):
         cursor.execute(f'CREATE VIEW {old} AS SELECT * FROM {new}')
 
 
+def _share_main_id_sequence(conn, table_name, dry_run=False):
+    """In a branch, number *table_name* from main's id sequence, if main has the table.
+
+    Main's rows reach a branch, and a branch's reach main, with their ids.  A table created by
+    a sync (for a type main created after the branch) would otherwise number new rows from 1,
+    colliding with the ids main hands out, at the next create in the branch or at merge.
+    Provisioning does the same for the tables it copies, which this leaves alone.
+
+    A table a sync created before this was done may hold rows numbered from its own sequence:
+    main's sequence first moves past them.  Returns whether the table was (or, with
+    *dry_run*, would be) changed.
+    """
+    if conn.alias == DEFAULT_DB_ALIAS:
+        return False
+    with connections[DEFAULT_DB_ALIAS].cursor() as cursor:
+        cursor.execute("SELECT pg_get_serial_sequence(to_regclass(%s)::text, 'id')", [table_name])
+        sequence = cursor.fetchone()[0]
+    if not sequence:
+        return False
+    with conn.cursor() as cursor:
+        table = _qualified_name(conn, cursor, table_name)
+        cursor.execute("SELECT pg_get_serial_sequence(%s, 'id')", [table])
+        own_sequence = cursor.fetchone()[0]
+        if not own_sequence or dry_run:
+            return bool(own_sequence)
+        cursor.execute(
+            'SELECT setval(%s, used) FROM ('
+            f'SELECT GREATEST(pg_sequence_last_value(%s::regclass), (SELECT max(id) FROM {table})) AS used'
+            ') s WHERE used > COALESCE(pg_sequence_last_value(%s::regclass), 0)',
+            [sequence, own_sequence, sequence],
+        )
+        cursor.execute(f'ALTER TABLE {table} ALTER COLUMN id DROP IDENTITY IF EXISTS')
+        cursor.execute(f'ALTER TABLE {table} ALTER COLUMN id SET DEFAULT nextval(%s)', [sequence])
+    return True
+
+
+def _continue_branch_id_sequence(conn, table_name):
+    """In main, while a branch merges, continue a table just created from the branch table's sequence.
+
+    The branch's sequence is past every id the branch handed out, including those of objects
+    it deleted again, which a squash merge doesn't replay.  Main then doesn't reuse them, so
+    the branch's change records for those ids don't show up in a new object's history.
+    """
+    if conn.alias != DEFAULT_DB_ALIAS or not is_branching_enabled():
+        return
+    from netbox_custom_objects.branching import applying_branch
+
+    branch = applying_branch()
+    if branch is None:
+        return
+    branch_table = f'{conn.ops.quote_name(branch.schema_name)}.{conn.ops.quote_name(table_name)}'
+    with conn.cursor() as cursor:
+        cursor.execute(
+            'SELECT setval(seq, last) FROM ('
+            "SELECT pg_get_serial_sequence(%s, 'id')::regclass AS seq, "
+            "pg_sequence_last_value(pg_get_serial_sequence(to_regclass(%s)::text, 'id')::regclass) AS last"
+            ') s WHERE seq IS NOT NULL AND last IS NOT NULL',
+            [table_name, branch_table],
+        )
+
+
 def _shadow_dropped_through(conn, table_names):
     """In a branch, leave an empty view under each of *table_names*, through tables just dropped.
 
@@ -3059,6 +3120,8 @@ class CustomObjectType(NetBoxModel):
 
         with _get_schema_connection().schema_editor() as schema_editor:
             schema_editor.create_model(model)
+            _share_main_id_sequence(schema_editor.connection, model._meta.db_table)
+            _continue_branch_id_sequence(schema_editor.connection, model._meta.db_table)
 
         self._store_base_column_snapshot(model)
 

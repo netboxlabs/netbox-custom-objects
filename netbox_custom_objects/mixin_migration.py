@@ -399,7 +399,36 @@ def heal_branch(branch, verbosity=1, dry_run=False):
     from netbox_branching.utilities import activate_branch
 
     with activate_branch(branch):
-        return heal_all_cots(verbosity=verbosity, dry_run=dry_run, using=branch.connection_name)
+        result = heal_all_cots(verbosity=verbosity, dry_run=dry_run, using=branch.connection_name)
+    result['healed'] += heal_id_sequences(branch.connection_name, verbosity=verbosity, dry_run=dry_run)
+    return result
+
+
+def heal_id_sequences(using, verbosity=1, dry_run=False):
+    """
+    Number a branch's custom object tables from main's id sequences.
+
+    A sync used to create the table of a type main created after the branch with
+    its own sequence, so the branch and main handed out the same ids.  See
+    _share_main_id_sequence().  Returns the number of tables changed.
+    """
+    from netbox_custom_objects.models import CustomObjectType, _share_main_id_sequence, _table_exists
+
+    conn = connections[using]
+    healed = 0
+    for cot in CustomObjectType.objects.using(using).all():
+        table_name = cot.get_database_table_name()
+        if not _table_exists(table_name, conn):
+            continue
+        if _share_main_id_sequence(conn, table_name, dry_run=dry_run):
+            healed += 1
+            if verbosity >= 1:
+                logger.info(
+                    "upgrade_custom_objects: %s table %r to number its rows from main's id sequence",
+                    'would change' if dry_run else 'changed',
+                    table_name,
+                )
+    return healed
 
 
 def heal_all_branches(verbosity=1, dry_run=False):
