@@ -77,7 +77,7 @@ def objectchange_field_migrator(model, data):
     return resolve(data)
 
 
-def _collect_co_refs(model_class, data, model_label=None):
+def _collect_co_refs(model_class, data, model_label=None, skip_keys=()):
     """Return ``(app.model, pk)`` refs from CO-specific shapes in *data*.
 
     Covers:
@@ -96,6 +96,9 @@ def _collect_co_refs(model_class, data, model_label=None):
     (dynamic CO models that aren't yet registered in ``apps.all_models``
     during the squash dep-graph phase).  Used as the ref label for the
     self-referential M2M fallback (see below).
+
+    ``skip_keys`` — keys of *data* the fallback leaves alone: those of fields
+    created in the same squash, whose targets ``_created_field_refs`` resolves.
     """
     from .constants import APP_LABEL
     from .models import POLY_M2M_SIDECAR_KEY
@@ -128,7 +131,7 @@ def _collect_co_refs(model_class, data, model_label=None):
     # in creates_map for the source model and are silently ignored.
     if model_label and model_label.startswith(f'{APP_LABEL}.'):
         for key, value in data.items():
-            if key in (POLY_M2M_SIDECAR_KEY, 'tags') or key in m2m_field_names:
+            if key in (POLY_M2M_SIDECAR_KEY, 'tags') or key in m2m_field_names or key in skip_keys:
                 continue
             if isinstance(value, list) and value and all(isinstance(v, int) for v in value):
                 for pk in value:
@@ -167,20 +170,58 @@ def _constraint_field_refs(data, fields_by_schema_id):
     return {fields_by_schema_id[(cot_id, sid)] for sid in schema_ids if (cot_id, sid) in fields_by_schema_id}
 
 
-def _created_field_refs(data, model_label, created_fields_by_column):
+def _co_type_id(model_label):
+    """The Custom Object Type id of the model *model_label* names, or None."""
+    from .utilities import extract_cot_id_from_model_name
+
+    if not model_label:
+        return None
+    cot_id = extract_cot_id_from_model_name(model_label.split('.', 1)[-1])
+    return None if cot_id is None else int(cot_id)
+
+
+def _object_type_label(object_type_id, labels_in_squash):
+    """The ``app.model`` label of ObjectType *object_type_id*, or None if it can't be found.
+
+    The ObjectType of a type created in the same squash exists only in the branch,
+    so *labels_in_squash* maps those first.
+    """
+    if object_type_id in labels_in_squash:
+        return labels_in_squash[object_type_id]
+    from core.models import ObjectType
+
+    try:
+        object_type = ObjectType.objects.get_for_id(object_type_id)
+    except ObjectType.DoesNotExist:
+        return None
+    return f'{object_type.app_label}.{object_type.model}'
+
+
+def _created_field_keys(data, model_label, created_fields_by_column):
+    """The keys of an object's *data* that belong to fields created in the same squash."""
+    cot_id = _co_type_id(model_label)
+    if not data or cot_id is None:
+        return set()
+    return {key for key in data if (cot_id, key) in created_fields_by_column}
+
+
+def _created_field_refs(data, model_label, created_fields_by_column, created_field_targets):
     """Return the refs of fields created in the same squash that an object's *data* writes.
 
     The object's model class predates those fields, so a walk over its fields can't find them.
+    The targets a Multi-object field among them lists are included, under the field's
+    related type, as ``_collect_co_refs`` can't tell what they are.
     """
-    from .utilities import extract_cot_id_from_model_name
-
-    if not data or not model_label:
-        return set()
-    cot_id_str = extract_cot_id_from_model_name(model_label.split('.', 1)[-1])
-    if cot_id_str is None:
-        return set()
-    cot_id = int(cot_id_str)
-    return {created_fields_by_column[(cot_id, key)] for key in data if (cot_id, key) in created_fields_by_column}
+    cot_id = _co_type_id(model_label)
+    refs = set()
+    for key in _created_field_keys(data, model_label, created_fields_by_column):
+        field_key = created_fields_by_column[(cot_id, key)]
+        refs.add(field_key)
+        target_label = created_field_targets.get(field_key)
+        value = data[key]
+        if target_label and isinstance(value, list):
+            refs.update((target_label, pk) for pk in value if isinstance(pk, int))
+    return refs
 
 
 def add_custom_object_dependencies(sender, collapsed_changes, **kwargs):
@@ -189,6 +230,10 @@ def add_custom_object_dependencies(sender, collapsed_changes, **kwargs):
     Walks every collapsed change for a CO model and mirrors squash's four
     edge-direction rules (UPDATE→DELETE, UPDATE→CREATE, CREATE→CREATE,
     DELETE→DELETE) using ``_collect_co_refs`` instead of the FK/GFK walker.
+    An object's CREATE or UPDATE also follows the CREATE of each field added in
+    the same squash that its data sets (``_created_field_refs``).  A field renamed
+    later in the branch matches too, as the rename rewrites the branch's change
+    records to the new name.
 
     The signal's ``operation`` kwarg ('merge' or 'revert') is intentionally
     ignored: these edges express physical "must exist before" relationships,
@@ -199,6 +244,7 @@ def add_custom_object_dependencies(sender, collapsed_changes, **kwargs):
 
     field_label = f'{APP_LABEL}.customobjecttypefield'
     constraint_label = f'{APP_LABEL}.customobjecttypeconstraint'
+    type_label = f'{APP_LABEL}.customobjecttype'
 
     deletes_map = {}
     updates_map = {}
@@ -217,9 +263,21 @@ def add_custom_object_dependencies(sender, collapsed_changes, **kwargs):
         elif action == 'delete':
             deletes_map[key] = cc
 
-    from .models import _occupied_columns
+    from extras.choices import CustomFieldTypeChoices
+
+    from .models import CustomObjectType, _occupied_columns
+
+    # The models of types created in the squash, by the ObjectType each was given in the branch.
+    labels_in_squash = {}
+    for key, cc in creates_map.items():
+        if isinstance(key, tuple) and key[0] == type_label:
+            object_type_id = (cc.postchange_data or {}).get('object_type')
+            if object_type_id is not None:
+                model_name = CustomObjectType.get_table_model_name(key[1]).lower()
+                labels_in_squash[object_type_id] = f'{APP_LABEL}.{model_name}'
 
     created_fields_by_column = {}
+    created_field_targets = {}
     for key, cc in creates_map.items():
         if not (isinstance(key, tuple) and key[0] == field_label):
             continue
@@ -228,6 +286,12 @@ def add_custom_object_dependencies(sender, collapsed_changes, **kwargs):
             continue
         for column in _occupied_columns(data['name'], data.get('type')):
             created_fields_by_column[(data['custom_object_type'], column)] = key
+        if (
+            data.get('type') == CustomFieldTypeChoices.TYPE_MULTIOBJECT
+            and not data.get('is_polymorphic')
+            and data.get('related_object_type') is not None
+        ):
+            created_field_targets[key] = _object_type_label(data['related_object_type'], labels_in_squash)
 
     for cc in collapsed_changes.values():
         meta = getattr(cc.model_class, '_meta', None)
@@ -251,7 +315,8 @@ def add_custom_object_dependencies(sender, collapsed_changes, **kwargs):
         else:
 
             def collect_refs(data, model_class=cc.model_class, model_label=model_label):
-                return _collect_co_refs(model_class, data, model_label=model_label)
+                skip_keys = _created_field_keys(data, model_label, created_fields_by_column)
+                return _collect_co_refs(model_class, data, model_label=model_label, skip_keys=skip_keys)
 
         if action == 'update':
             for ref in collect_refs(cc.prechange_data):
@@ -259,14 +324,17 @@ def add_custom_object_dependencies(sender, collapsed_changes, **kwargs):
                     deletes_map[ref].depends_on.add(cc.key)
                     cc.depended_by.add(ref)
             post_refs = collect_refs(cc.postchange_data) | _created_field_refs(
-                cc.postchange_data, model_label, created_fields_by_column
+                cc.postchange_data, model_label, created_fields_by_column, created_field_targets
             )
             for ref in post_refs:
                 if ref in creates_map:
                     cc.depends_on.add(ref)
                     creates_map[ref].depended_by.add(cc.key)
         elif action == 'create':
-            for ref in collect_refs(cc.postchange_data):
+            post_refs = collect_refs(cc.postchange_data) | _created_field_refs(
+                cc.postchange_data, model_label, created_fields_by_column, created_field_targets
+            )
+            for ref in post_refs:
                 if ref != cc.key and ref in creates_map:
                     cc.depends_on.add(ref)
                     creates_map[ref].depended_by.add(cc.key)
