@@ -2226,6 +2226,21 @@ class CustomObjectType(NetBoxModel):
         return current is not None and current is owner_model
 
     @classmethod
+    def _evict_models_cached_since(cls, cached_before):
+        """
+        Evict the models cached since *cached_before*, a copy of `_model_cache`.
+
+        Their registered classes are no longer reused either.  The caller must hold
+        `_global_lock`.
+        """
+        for key, entry in list(cls._model_cache.items()):
+            if cached_before.get(key) is not entry:
+                del cls._model_cache[key]
+                cls._through_model_cache.pop(key, None)
+                entry[0]._built_cache_timestamp = None
+        apps.get_models.cache_clear()
+
+    @classmethod
     def is_model_cached(cls, custom_object_type_id, branch_id=None):
         """True if a model is cached for (cot, branch)."""
         return (custom_object_type_id, branch_id) in cls._model_cache
@@ -2735,8 +2750,9 @@ class CustomObjectType(NetBoxModel):
             # branch-side delete tell its own registrations from main's.
             '_context_branch_id': branch_id,
             # The type's cache_timestamp this class was built from, to tell whether the
-            # class registered for the type is current.
-            '_built_cache_timestamp': self.cache_timestamp,
+            # class registered for the type is current.  Set once the class is cached, so
+            # the class of a failed or partial build is never reused.
+            '_built_cache_timestamp': None,
         }
 
         # Pass the generating models set to field generation
@@ -2987,8 +3003,14 @@ class CustomObjectType(NetBoxModel):
                     # reverse accessors on this model.  Done before it's cached, so no other
                     # thread gets it without them, and it stays uncached if one fails.
                     if not (skip_object_fields or skip_cot_object_fields):
-                        for source in CustomObjectType.objects.filter(pk__in=outdated_sources):
-                            source.get_model()
+                        cached_before = dict(self._model_cache)
+                        try:
+                            for source in CustomObjectType.objects.filter(pk__in=outdated_sources):
+                                source.get_model()
+                        except BaseException:
+                            # Sources built before the failure relate to this incomplete class.
+                            self._evict_models_cached_since(cached_before)
+                            raise
 
                     # Only cache fully-generated models.  Models generated with
                     # skip_object_fields=True or skip_cot_object_fields=True omit FK
@@ -2997,6 +3019,7 @@ class CustomObjectType(NetBoxModel):
                     # the startup loop (issue #408), or after a migrate-time call (#637).
                     if not (skip_object_fields or skip_cot_object_fields):
                         self._model_cache[(self.id, branch_id)] = (model, self.cache_timestamp)
+                        model._built_cache_timestamp = self.cache_timestamp
                     _mark_registered_in_transaction(model)
         finally:
             if token is not None:

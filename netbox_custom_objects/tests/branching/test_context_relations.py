@@ -235,13 +235,19 @@ class MultiObjectFieldBranchContextTestCase(BranchingTestBase, _TestBase):
         self.assertEqual(sorted(s.name for s in services), list(expected))
         return service_model, product_model
 
+    def _check_uncached(self, order):
+        """Load both types in *order* with neither cached in the active context."""
+        for cot in order:
+            CustomObjectType.clear_model_cache(cot.pk)
+        self._check(order=order)
+
     def _check_main_and_branch(self, order):
         # Main, the branch, then both again: each switch leaves the other context's classes
         # cached in the process.
         for _ in range(2):
-            self._check(order=order)
+            self._check_uncached(order)
             with activate_branch(self.branch):
-                self._check(order=order)
+                self._check_uncached(order)
 
     def test_target_type_loaded_first(self):
         self._check_main_and_branch((self.products, self.services))

@@ -1059,41 +1059,40 @@ class RelatedNameTestCase(CustomObjectsTestCase, TestCase):
         self.assertIs(primaries.model, slb_model)
         self.assertEqual([p.pk for p in primaries], [primary.pk])
 
-    def test_reverse_accessor_uses_current_class_of_source_type(self):
+    def _check_reverse_accessor_uses_current_source_model(self, field_type, name, related_name):
         """Rebuilding the target while the source's cached class is out of date gives the accessor
         to the source's current class, without loading the source first."""
-        for field_type, name, related_name in (
-            ('multiobject', 'slbs', 'certificates'),
-            ('object', 'slb', 'certificate_of'),
-        ):
-            with self.subTest(field_type=field_type):
-                self.create_custom_object_type_field(
-                    self.cert_cot,
-                    name=name,
-                    type=field_type,
-                    related_object_type=self.slb_object_type,
-                    related_name=related_name,
-                )
-                stale_cert_model = self.cert_cot.get_model()
-                slb_model = self.slb_cot.get_model()
-                slb = slb_model.objects.create(name=f'SLB-{field_type}')
-                cert = stale_cert_model.objects.create(
-                    name=f'cert-{field_type}', **({name: slb} if field_type == 'object' else {})
-                )
-                if field_type == 'multiobject':
-                    getattr(cert, name).add(slb)
+        self.create_custom_object_type_field(
+            self.cert_cot,
+            name=name,
+            type=field_type,
+            related_object_type=self.slb_object_type,
+            related_name=related_name,
+        )
+        stale_cert_model = self.cert_cot.get_model()
+        slb_model = self.slb_cot.get_model()
+        slb = slb_model.objects.create(name='SLB-A')
+        cert = stale_cert_model.objects.create(name='cert-1', **({name: slb} if field_type == 'object' else {}))
+        if field_type == 'multiobject':
+            getattr(cert, name).add(slb)
 
-                # As if another worker changed both types: the cached classes are out of date.
-                CustomObjectType.objects.filter(pk__in=[self.cert_cot.pk, self.slb_cot.pk]).update(
-                    cache_timestamp=timezone.now()
-                )
-                self.assertIs(CustomObjectType.get_cached_model(self.cert_cot.pk), stale_cert_model)
-                # The target's class is rebuilt before the source's.
-                slb_model = CustomObjectType.objects.get(pk=self.slb_cot.pk).get_model()
-                certificates = getattr(slb_model.objects.get(pk=slb.pk), related_name).all()
-                self.assertIsNot(certificates.model, stale_cert_model)
-                self.assertIs(certificates.model, CustomObjectType.objects.get(pk=self.cert_cot.pk).get_model())
-                self.assertEqual([c.pk for c in certificates], [cert.pk])
+        # As if another worker changed both types: the cached classes are out of date.
+        CustomObjectType.objects.filter(pk__in=[self.cert_cot.pk, self.slb_cot.pk]).update(
+            cache_timestamp=timezone.now()
+        )
+        self.assertIs(CustomObjectType.get_cached_model(self.cert_cot.pk), stale_cert_model)
+        # The target's class is rebuilt before the source's.
+        slb_model = CustomObjectType.objects.get(pk=self.slb_cot.pk).get_model()
+        certificates = getattr(slb_model.objects.get(pk=slb.pk), related_name).all()
+        self.assertIsNot(certificates.model, stale_cert_model)
+        self.assertIs(certificates.model, CustomObjectType.objects.get(pk=self.cert_cot.pk).get_model())
+        self.assertEqual([c.pk for c in certificates], [cert.pk])
+
+    def test_object_reverse_accessor_uses_current_source_model(self):
+        self._check_reverse_accessor_uses_current_source_model('object', 'slb', 'certificate_of')
+
+    def test_multiobject_reverse_accessor_uses_current_source_model(self):
+        self._check_reverse_accessor_uses_current_source_model('multiobject', 'slbs', 'certificates')
 
     def test_out_of_date_registered_target_class_is_not_reused(self):
         """A source resolves its target to the current class, not an out-of-date registered one."""
@@ -1166,8 +1165,13 @@ class RelatedNameTestCase(CustomObjectsTestCase, TestCase):
                 self.assertIs(owned.model, slb_model)
                 self.assertEqual([s.pk for s in owned], [slb.pk])
 
-    def test_failed_source_build_leaves_target_uncached(self):
-        """If building an out-of-date source type fails, the target's new class isn't cached."""
+    def _build_target_while_source_build_fails(self):
+        """
+        Relate Certificate and Vault types to SLB, then rebuild SLB while building its out-of-date
+        Vault source fails, after its Certificate source was built.
+
+        Return the Vault type and the class registered for SLB by the failed build.
+        """
         self.create_custom_object_type_field(
             self.cert_cot,
             name='slbs',
@@ -1175,16 +1179,24 @@ class RelatedNameTestCase(CustomObjectsTestCase, TestCase):
             related_object_type=self.slb_object_type,
             related_name='certificates',
         )
-        self.cert_cot.get_model()
-        self.slb_cot.get_model()
-        CustomObjectType.objects.filter(pk__in=[self.cert_cot.pk, self.slb_cot.pk]).update(
-            cache_timestamp=timezone.now()
+        vault_cot = self.create_custom_object_type(name='Vault', slug='vault')
+        self.create_custom_object_type_field(vault_cot, name='name', label='Name', type='text', primary=True)
+        self.create_custom_object_type_field(
+            vault_cot,
+            name='slbs',
+            type='multiobject',
+            related_object_type=self.slb_object_type,
+            related_name='vaults',
         )
+        cots = (self.cert_cot, vault_cot, self.slb_cot)
+        for cot in cots:
+            CustomObjectType.objects.get(pk=cot.pk).get_model()
+        CustomObjectType.objects.filter(pk__in=[cot.pk for cot in cots]).update(cache_timestamp=timezone.now())
 
         get_model = CustomObjectType.get_model
 
         def failing_get_model(cot, *args, **kwargs):
-            if cot.pk == self.cert_cot.pk:
+            if cot.pk == vault_cot.pk:
                 raise RuntimeError('source build failed')
             return get_model(cot, *args, **kwargs)
 
@@ -1195,6 +1207,41 @@ class RelatedNameTestCase(CustomObjectsTestCase, TestCase):
             CustomObjectType.objects.get(pk=self.slb_cot.pk).get_model()
         self.assertFalse(CustomObjectType.is_model_cached(self.slb_cot.pk))
         self.assertIsNone(model_in_generation(self.slb_cot.pk, None))
+        model_name = self.slb_cot.get_table_model_name(self.slb_cot.pk).lower()
+        return vault_cot, django_apps.all_models[APP_LABEL][model_name]
+
+    def _check_target_rebuilt(self, slb_model, failed_slb_model):
+        """*slb_model* is SLB's new class, with the reverse accessors of both sources."""
+        self.assertIsNot(slb_model, failed_slb_model)
+        self.assertIs(CustomObjectType.objects.get(pk=self.slb_cot.pk).get_model(), slb_model)
+        cert_model = CustomObjectType.objects.get(pk=self.cert_cot.pk).get_model()
+        vault_model = CustomObjectType.objects.get(pk=self.vault_cot.pk).get_model()
+        slb = slb_model.objects.create(name='SLB-A')
+        cert_model.objects.create(name='cert-1').slbs.add(slb)
+        vault_model.objects.create(name='vault-1').slbs.add(slb)
+        for accessor, source_model in (('certificates', cert_model), ('vaults', vault_model)):
+            related = getattr(slb, accessor).all()
+            self.assertIs(related.model, source_model)
+            self.assertEqual(len(related), 1)
+
+    def test_failed_source_build_leaves_target_uncached(self):
+        """
+        If building an out-of-date source type fails, the target's new class isn't cached, including
+        when another source resolves the target, which rebuilds it once the error clears.
+        """
+        self.vault_cot, failed_slb_model = self._build_target_while_source_build_fails()
+        vault_model = CustomObjectType.objects.get(pk=self.vault_cot.pk).get_model()
+        self._check_target_rebuilt(vault_model._meta.get_field('slbs').related_model, failed_slb_model)
+
+    def test_failed_source_build_evicts_sources_built_for_target(self):
+        """
+        If building an out-of-date source type fails, a source built for the target before it is
+        evicted, so it's rebuilt for the target's new class once the error clears.
+        """
+        self.vault_cot, failed_slb_model = self._build_target_while_source_build_fails()
+        self.assertFalse(CustomObjectType.is_model_cached(self.cert_cot.pk))
+        cert_model = CustomObjectType.objects.get(pk=self.cert_cot.pk).get_model()
+        self._check_target_rebuilt(cert_model._meta.get_field('slbs').related_model, failed_slb_model)
 
     def test_multiobject_field_without_related_name_has_no_reverse_accessor(self):
         """Without related_name, a MultiObject field has no reverse accessor on the related model."""
