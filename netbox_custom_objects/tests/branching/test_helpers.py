@@ -19,6 +19,7 @@ from netbox_custom_objects import _heal_branch_on_migrate, _reset_deferred_co_fi
 from netbox_custom_objects.branching import (
     _collect_co_refs,
     _constraint_field_refs,
+    _object_type_label,
     add_custom_object_dependencies,
     objectchange_field_migrator,
     supports_branching_resolver,
@@ -229,6 +230,54 @@ class AddCustomObjectDependenciesTestCase(SimpleTestCase):
         )
         cc = _change((self.co_label, 1), 'create', _model(), post={'name': 'x', 'sites': [5]})
         self.assertGraph(_build(field, cc), (field, cc))
+
+    def _created_multiobject_field(self, related_object_type):
+        return _change(
+            (FIELD_LABEL, 11),
+            'create',
+            post={
+                'custom_object_type': 1,
+                'name': 'sites',
+                'type': 'multiobject',
+                'related_object_type': related_object_type,
+            },
+        )
+
+    def test_created_field_targets_are_not_read_as_objects_of_the_type(self):
+        # Each object lists a site numbered like the other object, which isn't a reference to it.
+        field = self._created_multiobject_field(related_object_type=5)
+        first = _change((self.co_label, 29), 'create', _model(), post={'sites': [30]})
+        second = _change((self.co_label, 30), 'create', _model(), post={'sites': [29]})
+        with mock.patch('netbox_custom_objects.branching._object_type_label', return_value='dcim.site'):
+            collapsed = _build(field, first, second)
+        self.assertGraph(collapsed, (field, first), (field, second))
+
+    def test_created_field_targets_follow_their_creates(self):
+        field = self._created_multiobject_field(related_object_type=5)
+        site = _change(('dcim.site', 30), 'create')
+        cc = _change((self.co_label, 29), 'create', _model(), post={'sites': [30]})
+        with mock.patch('netbox_custom_objects.branching._object_type_label', return_value='dcim.site'):
+            collapsed = _build(field, site, cc)
+        self.assertGraph(collapsed, (field, cc), (site, cc))
+
+    def test_created_field_targets_of_a_type_created_in_the_squash(self):
+        # The type's ObjectType exists only in the branch, so it's matched to the type's create.
+        cot = _change((f'{APP_LABEL}.customobjecttype', 1), 'create', post={'object_type': 7})
+        field = self._created_multiobject_field(related_object_type=7)
+        target = _change((self.co_label, 2), 'create', _model(), post={})
+        cc = _change((self.co_label, 1), 'create', _model(), post={'sites': [2]})
+        with mock.patch('netbox_custom_objects.branching._object_type_label', wraps=_object_type_label) as label:
+            collapsed = _build(cot, field, target, cc)
+        label.assert_called_once_with(7, {7: self.co_label})
+        self.assertGraph(collapsed, (field, cc), (target, cc))
+
+    def test_created_field_targets_of_an_unknown_type_are_ignored(self):
+        field = self._created_multiobject_field(related_object_type=5)
+        first = _change((self.co_label, 29), 'create', _model(), post={'sites': [30]})
+        second = _change((self.co_label, 30), 'create', _model(), post={'sites': [29]})
+        with mock.patch('netbox_custom_objects.branching._object_type_label', return_value=None):
+            collapsed = _build(field, first, second)
+        self.assertGraph(collapsed, (field, first), (field, second))
 
     def test_update_depends_on_created_target(self):
         target = _change((self.co_label, 2), 'create', self.model, post={'peers': []})
