@@ -6,6 +6,7 @@ An object field must target its own context's class, or querying or assigning it
 instance of that class fails Django's isinstance checks.
 """
 
+from django.db import transaction
 from django.utils import timezone
 
 from netbox_custom_objects.models import CustomObjectType, CustomObjectTypeField
@@ -16,6 +17,10 @@ if HAS_BRANCHING:
     from netbox_branching.utilities import activate_branch
 
     from netbox.context_managers import event_tracking
+
+
+class _RolledBack(Exception):
+    pass
 
 
 def _field_names(model):
@@ -106,6 +111,27 @@ class ObjectFieldBranchContextTestCase(BranchingTestBase, _TestBase):
             self.assertFalse(hasattr(product_model, 'services'))
         service_model, product_model = self._models(self.services, self.products)
         self.assertIs(product_model.objects.get(name='prod-1').services.model, service_model)
+
+    def test_type_delete_in_branch_removes_accessor(self):
+        self._check_main_and_branch(self.products, self.services)
+        with activate_branch(self.branch), event_tracking(_make_request(self.user)):
+            CustomObjectType.objects.get(pk=self.services.pk).delete()
+            (product_model,) = self._models(self.products)
+            self.assertFalse(hasattr(product_model, 'services'))
+        service_model, product_model = self._models(self.services, self.products)
+        self.assertIs(product_model.objects.get(name='prod-1').services.model, service_model)
+
+    def test_type_delete_in_branch_rolled_back_keeps_accessor(self):
+        self._check_main_and_branch(self.products, self.services)
+        with activate_branch(self.branch), event_tracking(_make_request(self.user)):
+            with self.assertRaises(_RolledBack), transaction.atomic(using=self.branch.connection_name):
+                CustomObjectType.objects.get(pk=self.services.pk).delete()
+                raise _RolledBack
+            # Before anything rebuilds the service class, which would put the accessor back.
+            (product_model,) = self._models(self.products)
+            self.assertEqual([s.name for s in product_model.objects.get(name='prod-1').services.all()], ['svc-1'])
+            service_model, _product_model = self._check(self.services, self.products)
+            self.assertIn('tier', _field_names(service_model))
 
     def test_out_of_date_target_class_is_not_used(self):
         with activate_branch(self.branch):
