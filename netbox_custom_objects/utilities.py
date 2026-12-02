@@ -4,6 +4,7 @@ import warnings
 from contextlib import contextmanager
 
 from django.apps import apps
+from django.core.exceptions import FieldDoesNotExist
 from django.db import DEFAULT_DB_ALIAS, connections
 from django.db.models import Q, QuerySet
 from django.db.models.deletion import Collector
@@ -148,6 +149,8 @@ def _related_objects(self, related_model, related_fields, objs):
     target field's values runs the same query without that class check.
     """
     in_branch = self.using != DEFAULT_DB_ALIAS and _is_through_model(related_model)
+    if self.using != DEFAULT_DB_ALIAS and _branch_lacks_table(self, related_model, related_fields, objs):
+        return related_model._base_manager.using(self.using).none()
     model = objs.model if isinstance(objs, QuerySet) else type(objs[0]) if objs else None
     if model is None or not _is_custom_object_model(model):
         if in_branch and related_model._meta.db_table not in _own_tables(self):
@@ -157,6 +160,12 @@ def _related_objects(self, related_model, related_fields, objs):
     if in_branch:
         # A branch's through rows of custom objects are deleted by _BranchThroughRows.
         return related_model._base_manager.using(self.using).none()
+    return _related_by_key(self, related_model, related_fields, objs)
+
+
+def _related_by_key(collector, related_model, related_fields, objs):
+    """The rows of *related_model* whose *related_fields* point at *objs*, custom objects,
+    matched by key; see ``_related_objects()``."""
 
     def keys(field):
         attname = field.target_field.attname
@@ -168,7 +177,7 @@ def _related_objects(self, related_model, related_fields, objs):
         [(f'{field.name}__in', keys(field)) for field in related_fields],
         connector=Q.OR,
     )
-    return related_model._base_manager.using(self.using).filter(predicate)
+    return related_model._base_manager.using(collector.using).filter(predicate)
 
 
 def _own_tables(collector):
@@ -179,6 +188,155 @@ def _own_tables(collector):
 
         tables = collector._own_tables = _own_table_names(connections[collector.using])
     return tables
+
+
+def _branch_relations(collector):
+    """``{name: (relkind, columns)}`` of the custom object tables and views in the schema of
+    *collector*'s branch connection, looked up once per collector."""
+    relations = collector.__dict__.get('_branch_relations')
+    if relations is None:
+        relations = {}
+        with connections[collector.using].cursor() as cursor:
+            cursor.execute(
+                """
+                SELECT c.relname, c.relkind, a.attname
+                FROM pg_catalog.pg_class c
+                JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+                JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped
+                WHERE n.nspname = current_schema() AND c.relkind IN ('r', 'v')
+                  AND starts_with(c.relname, 'custom_objects_')
+                """
+            )
+            for name, relkind, column in cursor.fetchall():
+                relations.setdefault(name, (relkind, set()))[1].add(column)
+        collector._branch_relations = relations
+    return relations
+
+
+def _branch_lacks_table(collector, related_model, related_fields, objs):
+    """
+    In a branch, whether the deletion must skip *related_model*'s table because the branch's
+    schema doesn't match it.
+
+    Only main's custom object classes are registered, so the relations a deletion follows can
+    be main's, for a type or field the branch doesn't have, or has changed.  Through the search
+    path, a table the branch lacks is main's: the deletion, and core's change logging, which
+    follows the same relations, would change main's rows.  For such a table, ``delete()`` puts
+    an empty view under its name in the branch's schema (see ``models.shadow_main_tables()``),
+    and the deletion skips it: nothing in it is the branch's.  If the branch has the table but
+    not every column main's class reads, ``delete()`` refuses the deletion, which would otherwise
+    fail on the missing column.
+
+    For a through model, its source type's table is checked too: core's change logging reads
+    it through main's class to remove the deleted object from the field.  Where the deletion
+    isn't logged, e.g. in a sync, only the rows pointing at *objs* are read, so only those
+    count.
+    """
+    models = []
+    if _is_through_model(related_model):
+        try:
+            source = related_model._meta.get_field('source').related_model
+        except FieldDoesNotExist:
+            source = None
+        models = [related_model]
+        if isinstance(source, type) and _is_custom_object_model(source):
+            models.append(source)
+    elif _is_custom_object_model(related_model):
+        models = [related_model]
+
+    skip = False
+    conflicts = {}
+    for model in models:
+        table = model._meta.db_table
+        columns = {field.column for field in model._meta.local_concrete_fields}
+        relkind, own_columns = _branch_relations(collector).get(table, (None, set()))
+        missing = columns - own_columns
+        if relkind == 'r':
+            if missing:
+                conflicts[table] = (model, sorted(missing))
+            continue
+        if relkind is None and _definition_exempt(model):
+            # The branch has every type and field main has, and those main created after the
+            # branch have no table here: their rows are main's, in the branch as elsewhere.
+            continue
+        # No table, or a view made earlier: an empty one, or one under a renamed through table's
+        # old name, whose rows the custom objects' own deletion handles.  An empty one missing a
+        # column main has added since is replaced.
+        if relkind is None or missing:
+            collector.__dict__.setdefault('_branch_shadows', {})[table] = model
+        skip = skip or model is related_model
+    if skip:
+        return True
+    if conflicts and not _change_logging_active():
+        # Core's change logging reads every table above through main's class.  Without it, e.g.
+        # in a sync, the deletion reads only *related_model*'s rows that point at *objs*, and
+        # the query for them only the columns that point.
+        conflicts = {table: conflict for table, conflict in conflicts.items() if conflict[0] is related_model}
+        if conflicts and not _branch_rows_point_at(collector, related_model, related_fields, objs):
+            return True
+    if not conflicts:
+        return False
+    collector.__dict__.setdefault('_branch_schema_conflicts', {}).update(conflicts)
+    return True
+
+
+def _change_logging_active():
+    """Whether core's change logging records the deletion, which follows its relations."""
+    from netbox.context import current_request
+
+    return current_request.get() is not None
+
+
+def _definition_exempt(model):
+    """Whether netbox-branching exempts the definition of *model*'s type or field, so the branch
+    reads it from main."""
+    from netbox_custom_objects.models import exempt_schema_models
+
+    exempt = exempt_schema_models()
+    if 'netbox_custom_objects.customobjecttype' in exempt:
+        return True
+    return _is_through_model(model) and 'netbox_custom_objects.customobjecttypefield' in exempt
+
+
+def _branch_rows_point_at(collector, related_model, related_fields, objs):
+    """Whether rows in the branch's table of *related_model* point at *objs* through
+    *related_fields*, any of whose columns the table may lack."""
+    _relkind, own_columns = _branch_relations(collector).get(related_model._meta.db_table, (None, set()))
+    related_fields = [field for field in related_fields if field.column in own_columns]
+    if not related_fields:
+        return False
+    model = objs.model if isinstance(objs, QuerySet) else type(objs[0]) if objs else None
+    if model is None:
+        return False
+    if _is_custom_object_model(model):
+        rows = _related_by_key(collector, related_model, related_fields, objs)
+    else:
+        rows = _real_related_objects(collector, related_model, related_fields, objs)
+    return rows.exists()
+
+
+def _branch_is_syncing():
+    """True if the active branch is being synced, i.e. main's changes are being replayed in it."""
+    from netbox_branching.choices import BranchStatusChoices
+    from netbox_branching.contextvars import active_branch
+    from netbox_branching.models import Branch
+
+    branch = active_branch.get()
+    return branch is not None and Branch.objects.filter(pk=branch.pk, status=BranchStatusChoices.SYNCING).exists()
+
+
+def _prepare_branch_deletion(collector):
+    """Refuse or prepare a branch's deletion, as ``_branch_lacks_table()`` found."""
+    conflicts = collector.__dict__.get('_branch_schema_conflicts')
+    if conflicts:
+        from netbox_custom_objects.models import BranchSchemaDiffers
+
+        raise BranchSchemaDiffers(conflicts, syncing=_branch_is_syncing())
+    shadows = collector.__dict__.get('_branch_shadows')
+    if shadows:
+        from netbox_custom_objects.models import shadow_main_tables
+
+        shadow_main_tables(connections[collector.using], shadows)
 
 
 class _BranchThroughRows:
@@ -219,6 +377,7 @@ def _check_protection_first(real_delete):
 
         self._polymorphic_on_delete_prepared = True
         if self.using != DEFAULT_DB_ALIAS:
+            _prepare_branch_deletion(self)
             objects = {
                 model: {obj.pk for obj in objs} for model, objs in self.data.items() if _is_custom_object_model(model)
             }

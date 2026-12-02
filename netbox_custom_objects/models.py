@@ -98,6 +98,7 @@ from netbox_custom_objects.jobs import ReindexCustomObjectTypeJob
 from netbox_custom_objects.mixin_migration import heal_unmasked_fields
 from netbox_custom_objects.utilities import (
     _is_custom_object_model,
+    _is_through_model,
     _suppress_clear_cache,
     extract_cot_id_from_model_name,
     generate_model,
@@ -347,9 +348,45 @@ def _shadow_dropped_through(conn, table_names):
             )
 
 
+def shadow_main_tables(conn, models_by_table):
+    """In a branch, put an empty view under the name of each table that main's class in
+    *models_by_table* uses and the branch lacks, with that class's columns.
+
+    As in ``_shadow_dropped_through()``, the relations Django follows for a deletion are main's,
+    and without the name in the branch's schema the search path resolves it to main's table.
+    An earlier view missing a column main has since added is replaced.  Creating the table, e.g.
+    when a sync creates the type in the branch, drops the view first.
+    """
+    if conn.alias == DEFAULT_DB_ALIAS:
+        return
+    with conn.cursor() as cursor:
+        for table_name, model in models_by_table.items():
+            fields = model._meta.local_concrete_fields
+            table = _qualified_name(conn, cursor, table_name)
+            # Another deletion in the branch may be making the same view: wait for it, then
+            # look again, as its view or a table created meanwhile can't be seen before.
+            cursor.execute('SELECT pg_advisory_xact_lock(hashtext(%s))', [table])
+            cursor.execute(
+                """
+                SELECT c.relkind, array_agg(a.attname::text)
+                FROM pg_catalog.pg_class c
+                JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped
+                WHERE c.relnamespace = current_schema()::regnamespace AND c.relname = %s
+                GROUP BY c.relkind
+                """,
+                [table_name],
+            )
+            row = cursor.fetchone()
+            if row is not None and (row[0] != 'v' or {f.column for f in fields} <= set(row[1])):
+                continue
+            columns = ', '.join(f'NULL::{f.db_type(conn)} AS {conn.ops.quote_name(f.column)}' for f in fields)
+            cursor.execute(f'DROP VIEW IF EXISTS {table}')
+            cursor.execute(f'CREATE VIEW {table} AS SELECT {columns} WHERE false')
+
+
 def _drop_through_view(conn, name):
-    """In a branch, drop a view made by ``_alias_old_through()`` or ``_shadow_dropped_through()``
-    under *name*, so a through table can be created or renamed to that name.
+    """In a branch, drop a view made by ``_alias_old_through()``, ``_shadow_dropped_through()``
+    or ``shadow_main_tables()`` under *name*, so a table can be created or renamed to that name.
     """
     if conn.alias == DEFAULT_DB_ALIAS:
         return
@@ -531,6 +568,42 @@ def _get_schema_connection():
 
 class SchemaChangeRefused(AbortRequest):
     """A type, field or constraint change refused in a branch, as its model is exempt from branching."""
+
+
+class BranchSchemaDiffers(AbortRequest):
+    """A deletion in a branch refused, as a branch table lacks columns main's definition of its type uses."""
+
+    def __init__(self, conflicts, syncing=False):
+        """*conflicts* maps table names to ``(model, missing columns)``."""
+        details = '; '.join(
+            f'{_describe_branch_table(model)} ({", ".join(columns)})' for model, columns in conflicts.values()
+        )
+        if syncing:
+            message = _(
+                "A deletion from main can't be applied in this branch: objects in the branch refer to "
+                "what it deletes, and it follows main's current definition of their custom object types, "
+                "whose tables in the branch don't have these columns: {details}. This happens when main "
+                'changed those types after the deletion. The branch can be merged without syncing, or '
+                "main's changes to those types undone."
+            )
+        else:
+            message = _(
+                "This can't be deleted in this branch: deleting it follows main's definition of "
+                "custom object types whose tables in the branch don't have these columns: {details}. "
+                "Sync the branch, or delete it once the branch's changes to those types are merged."
+            )
+        super().__init__(message.format(details=details))
+        # AbortRequest keeps only .message; str() and logs read args.
+        self.args = (self.message,)
+
+
+def _describe_branch_table(model):
+    """The custom object type, and for a through table its field, that *model*'s table belongs to."""
+    if _is_through_model(model):
+        source = model._meta.get_field('source').related_model
+        field_name = model._meta.db_table.removeprefix(f'{source._meta.db_table}_')
+        return f'{source._meta.verbose_name}, field {field_name}'
+    return str(model._meta.verbose_name)
 
 
 class TypeReferencedInBranches(AbortRequest):
@@ -3119,6 +3192,7 @@ class CustomObjectType(NetBoxModel):
         self.object_type.save()
 
         with _get_schema_connection().schema_editor() as schema_editor:
+            _drop_through_view(schema_editor.connection, model._meta.db_table)
             schema_editor.create_model(model)
             _share_main_id_sequence(schema_editor.connection, model._meta.db_table)
             _continue_branch_id_sequence(schema_editor.connection, model._meta.db_table)
