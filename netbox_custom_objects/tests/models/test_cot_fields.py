@@ -1165,10 +1165,11 @@ class RelatedNameTestCase(CustomObjectsTestCase, TestCase):
                 self.assertIs(owned.model, slb_model)
                 self.assertEqual([s.pk for s in owned], [slb.pk])
 
-    def _build_target_while_source_build_fails(self):
+    def _build_target_while_source_build_fails(self, cert_current=False):
         """
         Relate Certificate and Vault types to SLB, then rebuild SLB while building its out-of-date
-        Vault source fails, after its Certificate source was built.
+        Vault source fails.  The Certificate source is built before it, or with *cert_current*,
+        stays cached and current.
 
         Return the Vault type and the class registered for SLB by the failed build.
         """
@@ -1191,7 +1192,8 @@ class RelatedNameTestCase(CustomObjectsTestCase, TestCase):
         cots = (self.cert_cot, vault_cot, self.slb_cot)
         for cot in cots:
             CustomObjectType.objects.get(pk=cot.pk).get_model()
-        CustomObjectType.objects.filter(pk__in=[cot.pk for cot in cots]).update(cache_timestamp=timezone.now())
+        outdated = [vault_cot, self.slb_cot] if cert_current else cots
+        CustomObjectType.objects.filter(pk__in=[cot.pk for cot in outdated]).update(cache_timestamp=timezone.now())
 
         get_model = CustomObjectType.get_model
 
@@ -1225,20 +1227,21 @@ class RelatedNameTestCase(CustomObjectsTestCase, TestCase):
             self.assertEqual(len(related), 1)
 
     def test_failed_source_build_leaves_target_uncached(self):
-        """
-        If building an out-of-date source type fails, the target's new class isn't cached, including
-        when another source resolves the target, which rebuilds it once the error clears.
-        """
+        """Rebuild a failed target when another source resolves it after the error clears."""
         self.vault_cot, failed_slb_model = self._build_target_while_source_build_fails()
         vault_model = CustomObjectType.objects.get(pk=self.vault_cot.pk).get_model()
         self._check_target_rebuilt(vault_model._meta.get_field('slbs').related_model, failed_slb_model)
 
     def test_failed_source_build_evicts_sources_built_for_target(self):
-        """
-        If building an out-of-date source type fails, a source built for the target before it is
-        evicted, so it's rebuilt for the target's new class once the error clears.
-        """
+        """Evict sources from a failed build and reconnect them to the rebuilt target."""
         self.vault_cot, failed_slb_model = self._build_target_while_source_build_fails()
+        self.assertFalse(CustomObjectType.is_model_cached(self.cert_cot.pk))
+        cert_model = CustomObjectType.objects.get(pk=self.cert_cot.pk).get_model()
+        self._check_target_rebuilt(cert_model._meta.get_field('slbs').related_model, failed_slb_model)
+
+    def test_failed_source_build_evicts_current_sources_repointed_to_target(self):
+        """Evict a cached, current source repointed to a failed target, and reconnect it to the rebuilt one."""
+        self.vault_cot, failed_slb_model = self._build_target_while_source_build_fails(cert_current=True)
         self.assertFalse(CustomObjectType.is_model_cached(self.cert_cot.pk))
         cert_model = CustomObjectType.objects.get(pk=self.cert_cot.pk).get_model()
         self._check_target_rebuilt(cert_model._meta.get_field('slbs').related_model, failed_slb_model)

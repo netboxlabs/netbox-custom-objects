@@ -2670,6 +2670,8 @@ class CustomObjectType(NetBoxModel):
         branch_id = self._active_branch_id()
         # Other types whose reverse accessors this model needs once it's built.
         outdated_sources = set()
+        # Other types whose cached models are repointed to this model.
+        repointed_sources = set()
 
         # Lock guards the cache check, not the miss → re-cache window.  Two
         # threads can regenerate the same (cot_id, branch_id) in parallel;
@@ -2948,6 +2950,8 @@ class CustomObjectType(NetBoxModel):
                         )
                         if m2m_field is None:
                             continue
+                        if inbound_field.custom_object_type_id != self.id:
+                            repointed_sources.add(inbound_field.custom_object_type_id)
                         m2m_field.remote_field.model = model
                         m2m_field.related_model = model
                         m2m_field.__dict__.pop('path_infos', None)
@@ -2990,6 +2994,8 @@ class CustomObjectType(NetBoxModel):
                         )
                         if fk_field is None:
                             continue
+                        if inbound_fk_field.custom_object_type_id != self.id:
+                            repointed_sources.add(inbound_fk_field.custom_object_type_id)
                         fk_field.remote_field.model = model
                         fk_field.related_model = model
                         fk_field.to = model
@@ -3002,13 +3008,16 @@ class CustomObjectType(NetBoxModel):
                     # Regenerate missing or outdated source models to install their
                     # reverse accessors on this model.  Done before it's cached, so no other
                     # thread gets it without them, and it stays uncached if one fails.
-                    if not (skip_object_fields or skip_cot_object_fields):
+                    if outdated_sources and not (skip_object_fields or skip_cot_object_fields):
                         cached_before = dict(self._model_cache)
                         try:
                             for source in CustomObjectType.objects.filter(pk__in=outdated_sources):
                                 source.get_model()
                         except BaseException:
-                            # Sources built before the failure relate to this incomplete class.
+                            # Sources built before the failure, and cached ones repointed above,
+                            # relate to this incomplete class.
+                            for source_id in repointed_sources:
+                                cached_before.pop((source_id, branch_id), None)
                             self._evict_models_cached_since(cached_before)
                             raise
 
