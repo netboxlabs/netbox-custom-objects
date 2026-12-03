@@ -4,7 +4,7 @@ Deleting an object in a branch when the branch's custom object schema differs fr
 Only main's custom object classes are registered, so a deletion follows their relations.  A
 table the branch doesn't have resolves to main's through the search path, so the deletion must
 not reach it; a table missing columns main's class reads can't be followed, so the deletion is
-refused.
+refused.  A sync replaying main's deletion follows the branch's classes instead.
 """
 
 import unittest
@@ -182,29 +182,31 @@ class BranchDeleteWithMainSchemaTestCase(BranchingTestBase, _TestBase):
         through = CustomObjectType.get_cached_through_model(cot.pk, field.through_model_name)
         self.assertEqual(_describe_branch_table(through), f'{model._meta.verbose_name}, field sites')
 
-    def test_sync_replaying_deletion_main_followed_by_field_change(self):
+    def _sync_deletion_main_followed_by_field_change(self, on_delete):
         with event_tracking(self.request):
             cot = self._create_type()
-            self._add_site_field(cot, 'set_null')
+            self._add_site_field(cot, on_delete)
             self._model(cot).objects.create(name='holder-1', site=self.site)
         branch = _provision_branch('Branch', 'iterative', self.user)
         with event_tracking(self.request):
             Site.objects.get(pk=self.site.pk).delete()
-            notes = CustomObjectTypeField.objects.create(custom_object_type=cot, name='notes', type='text')
+            CustomObjectTypeField.objects.create(custom_object_type=cot, name='notes', type='text')
         self._model(cot)
 
-        for _attempt in range(2):
-            with self.assertRaisesMessage(BranchSchemaDiffers, "can't be applied in this branch"):
-                branch.sync(user=self.user, commit=True)
-
-        # Undoing main's change to the type lets the sync through.
-        with event_tracking(self.request):
-            CustomObjectTypeField.objects.get(pk=notes.pk).delete()
-        self._model(cot)
+        # The sync follows the branch's definition of the type, which gets the field afterward.
         branch.sync(user=self.user, commit=True)
         with activate_branch(branch):
             self.assertFalse(Site.objects.filter(pk=self.site.pk).exists())
-            self.assertIsNone(self._model(cot).objects.get(name='holder-1').site_id)
+            model = self._model(cot)
+            self.assertIn('notes', {field.name for field in model._meta.fields})
+            return model.objects.filter(name='holder-1').first()
+
+    def test_sync_replaying_deletion_main_followed_by_field_change(self):
+        holder = self._sync_deletion_main_followed_by_field_change('set_null')
+        self.assertIsNone(holder.site_id)
+
+    def test_sync_replaying_cascading_deletion_main_followed_by_field_change(self):
+        self.assertIsNone(self._sync_deletion_main_followed_by_field_change('cascade'))
 
     def test_sync_replaying_deletion_nothing_in_branch_refers_to(self):
         with event_tracking(self.request):

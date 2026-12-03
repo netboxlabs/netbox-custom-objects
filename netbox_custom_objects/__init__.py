@@ -16,7 +16,7 @@ from django.db.utils import OperationalError, ProgrammingError
 
 from netbox.plugins import PluginConfig
 
-from .branching import merging_branch_model
+from .branching import merging_branch_model, syncing_branch_id
 from .constants import APP_LABEL as APP_LABEL
 from .utilities import (
     extract_cot_id_from_model_name,
@@ -145,10 +145,12 @@ def _register_branching_hooks_once():
     from .branching import (
         add_custom_object_dependencies,
         mark_applying_branch,
+        mark_syncing_branch,
         objectchange_field_migrator,
         remove_unmerged_object_types,
         supports_branching_resolver,
         unmark_applying_branch,
+        unmark_syncing_branch,
     )
 
     for sig in (pre_merge, post_merge, pre_sync, post_sync, pre_revert, post_revert):
@@ -157,6 +159,8 @@ def _register_branching_hooks_once():
         sig.connect(mark_applying_branch, weak=False)
     for sig in (post_merge, post_revert):
         sig.connect(unmark_applying_branch, weak=False)
+    pre_sync.connect(mark_syncing_branch, weak=False)
+    post_sync.connect(unmark_syncing_branch, weak=False)
     branching_post_migrate.connect(_heal_branch_on_migrate, weak=False)
     post_delete.connect(remove_unmerged_object_types, sender=Branch, weak=False)
 
@@ -729,6 +733,10 @@ class CustomObjectsPluginConfig(PluginConfig):
 
                 if context_branch_id != CustomObjectType._active_branch_id():
                     return self._get_context_model(model, model_name)
+            elif context_branch_id is None and self._syncing_in_active_branch(model):
+                # Main's class can have columns of fields main added after the change the sync
+                # replays, which the branch's table doesn't have yet.
+                return self._get_context_model(model, model_name)
             # A dynamic model built inside a transaction that then rolled back no
             # longer matches its table; rebuild it (issue #767).  See
             # CustomObjectType.get_model() and _mark_registered_in_transaction.
@@ -781,6 +789,18 @@ class CustomObjectsPluginConfig(PluginConfig):
             # inside the block because it also queries CustomObjectTypeField,
             # which could be missing or have an absent column.
             raise LookupError(f"App '{self.label}' doesn't have a '{model_name}' model.")
+
+    @staticmethod
+    def _syncing_in_active_branch(model):
+        """Whether *model* is a type's class, and the active branch is being synced."""
+        if not isinstance(getattr(model, 'custom_object_type_id', None), int):
+            return False
+        branch_id = syncing_branch_id()
+        if branch_id is None:
+            return False
+        from .models import CustomObjectType
+
+        return branch_id == CustomObjectType._active_branch_id()
 
     def _get_context_model(self, model, model_name):
         """The active context's class for *model*, which was built for another branch.

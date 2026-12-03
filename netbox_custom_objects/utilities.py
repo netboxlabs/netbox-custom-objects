@@ -150,6 +150,10 @@ def _related_objects(self, related_model, related_fields, objs):
     """
     if _type_absent_from_context(related_model):
         return related_model._base_manager.using(self.using).none()
+    if self.using != DEFAULT_DB_ALIAS:
+        related_model, related_fields = _syncing_branch_relation(related_model, related_fields)
+        if not related_fields:
+            return related_model._base_manager.using(self.using).none()
     in_branch = self.using != DEFAULT_DB_ALIAS and _is_through_model(related_model)
     if self.using != DEFAULT_DB_ALIAS and _branch_lacks_table(self, related_model, related_fields, objs):
         return related_model._base_manager.using(self.using).none()
@@ -163,6 +167,40 @@ def _related_objects(self, related_model, related_fields, objs):
         # A branch's through rows of custom objects are deleted by _BranchThroughRows.
         return related_model._base_manager.using(self.using).none()
     return _related_by_key(self, related_model, related_fields, objs)
+
+
+def _syncing_branch_relation(related_model, related_fields):
+    """
+    In a branch being synced, the branch's class for the type of *related_model*, a class main
+    built for a custom object type, and that class's fields matching *related_fields*.
+
+    Main's class can have columns of fields main added after the deletion the sync replays,
+    which the branch's table doesn't have yet.  A field the branch's class lacks can't point
+    at anything in the branch.
+    """
+    if not _is_custom_object_model(related_model) or getattr(related_model, '_context_branch_id', None) is not None:
+        return related_model, related_fields
+    from netbox_custom_objects.branching import syncing_branch_id
+    from netbox_custom_objects.models import CustomObjectType
+
+    branch_id = syncing_branch_id()
+    if branch_id is None or branch_id != CustomObjectType._active_branch_id():
+        return related_model, related_fields
+    try:
+        model = apps.get_model(related_model._meta.app_label, related_model._meta.model_name)
+    except LookupError:
+        return related_model, related_fields
+    if model is related_model:
+        return related_model, related_fields
+    fields = []
+    for field in related_fields:
+        try:
+            own_field = model._meta.get_field(field.name)
+        except FieldDoesNotExist:
+            continue
+        if own_field.is_relation and own_field.related_model._meta.label == field.related_model._meta.label:
+            fields.append(own_field)
+    return model, fields
 
 
 def _type_absent_from_context(related_model):

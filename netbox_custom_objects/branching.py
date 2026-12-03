@@ -27,6 +27,31 @@ def unmark_applying_branch(sender, **kwargs):
     _applying_branch.set(None)
 
 
+# The branch this process is syncing, if any; see syncing_branch_id().
+_syncing_branch = ContextVar('netbox_custom_objects_syncing_branch', default=None)
+
+
+def mark_syncing_branch(sender, branch, **kwargs):
+    """netbox-branching's ``pre_sync`` receiver; see syncing_branch_id()."""
+    _syncing_branch.set(branch.pk)
+
+
+def unmark_syncing_branch(sender, **kwargs):
+    """Clear the branch context after a sync."""
+    _syncing_branch.set(None)
+
+
+def syncing_branch_id():
+    """The id of the branch this process is syncing, or None.
+
+    A sync replays main's changes in the branch through each type's class for the branch,
+    whose table lacks the columns of fields main added after the change.  A failed sync skips
+    ``post_sync``, so the id can outlive it; a lookup in that branch then gets the branch's
+    class, which matches its tables too.
+    """
+    return _syncing_branch.get()
+
+
 def applying_branch():
     """The branch whose merge or revert this process is running, or None."""
     branch = _applying_branch.get()

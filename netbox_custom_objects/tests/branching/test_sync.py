@@ -395,3 +395,81 @@ class ConcurrentEditSyncTestCase(BranchingTestBase, _TestBase):
         self.assertIn('main_alpha', branch_cols, 'Branch column must converge to main_alpha after sync')
         self.assertNotIn('branch_alpha', branch_cols, 'branch_alpha column must be gone after sync')
         self.assertNotIn('alpha', branch_cols, 'alpha column must be gone after sync')
+
+
+@unittest.skipUnless(HAS_BRANCHING, 'netbox-branching is not installed')
+class ObjectChangeBeforeFieldAddedSyncTestCase(BranchingTestBase, _TestBase):
+    """A sync replays changes to custom objects that main made before adding a field to their type."""
+
+    def setUp(self):
+        super().setUp()
+        self.request = _make_request(self.user)
+        with event_tracking(self.request):
+            self.cot = CustomObjectType.objects.create(name='holder', slug='holder')
+            CustomObjectTypeField.objects.create(custom_object_type=self.cot, name='name', type='text', primary=True)
+            self.holder = self._model().objects.create(name='holder-1')
+        self.addCleanup(CustomObjectType.clear_model_cache)
+
+    def _model(self):
+        return CustomObjectType.objects.get(pk=self.cot.pk).get_model()
+
+    def _add_notes_field(self):
+        CustomObjectTypeField.objects.create(custom_object_type=self.cot, name='notes', type='text')
+        self._model()
+
+    def _assert_branch_has(self, branch, names):
+        with activate_branch(branch):
+            model = self._model()
+            self.assertIn('notes', {field.name for field in model._meta.fields})
+            self.assertEqual(sorted(model.objects.values_list('name', flat=True)), names)
+
+    def test_sync_replays_update_made_before_field_added(self):
+        branch = _provision_branch('Branch', 'iterative', self.user)
+        with event_tracking(self.request):
+            holder = self._model().objects.get(pk=self.holder.pk)
+            holder.snapshot()
+            holder.name = 'holder-renamed'
+            holder.save()
+            self._add_notes_field()
+
+        branch.sync(user=self.user, commit=True)
+        self._assert_branch_has(branch, ['holder-renamed'])
+
+    def test_sync_replays_creation_made_before_field_added(self):
+        branch = _provision_branch('Branch', 'iterative', self.user)
+        with event_tracking(self.request):
+            self._model().objects.create(name='holder-2')
+            self._add_notes_field()
+
+        branch.sync(user=self.user, commit=True)
+        self._assert_branch_has(branch, ['holder-1', 'holder-2'])
+
+    def test_sync_replays_deletion_made_before_field_added(self):
+        branch = _provision_branch('Branch', 'iterative', self.user)
+        with event_tracking(self.request):
+            self._model().objects.get(pk=self.holder.pk).delete()
+            self._add_notes_field()
+
+        branch.sync(user=self.user, commit=True)
+        self._assert_branch_has(branch, [])
+
+    def test_sync_replays_update_made_before_field_added_to_object_branch_changed(self):
+        with event_tracking(self.request):
+            CustomObjectTypeField.objects.create(custom_object_type=self.cot, name='rack', type='text')
+        branch = _provision_branch('Branch', 'iterative', self.user)
+        with activate_branch(branch), event_tracking(_make_request(self.user)):
+            holder = self._model().objects.get(pk=self.holder.pk)
+            holder.snapshot()
+            holder.rack = 'R1'
+            holder.save()
+        with event_tracking(self.request):
+            holder = self._model().objects.get(pk=self.holder.pk)
+            holder.snapshot()
+            holder.name = 'holder-renamed'
+            holder.save()
+            self._add_notes_field()
+
+        branch.sync(user=self.user, commit=True)
+        self._assert_branch_has(branch, ['holder-renamed'])
+        with activate_branch(branch):
+            self.assertEqual(self._model().objects.get(pk=self.holder.pk).rack, 'R1')
