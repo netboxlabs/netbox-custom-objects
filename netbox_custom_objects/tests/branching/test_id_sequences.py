@@ -95,6 +95,39 @@ class ReplayedTableIdSequenceTestCase(BranchingTestBase, _TestBase):
             ['gadget-1', 'gadget-branch', 'gadget-main'],
         )
 
+    def test_upgrade_moves_main_id_sequence_past_type_merged_before(self):
+        branch = _provision_branch('Branch merged before', 'iterative', self.user)
+        with activate_branch(branch), event_tracking(_make_request(self.user)):
+            cot = _create_type('gizmo')
+            model = cot.get_model()
+            ids = [model.objects.create(name=f'gizmo-{i}').pk for i in range(3)]
+        branch.merge(user=self.user, commit=True)
+        branch.delete()
+
+        # As a merge made the table before the upgrade: main's sequence was never used.
+        table = cot.get_database_table_name()
+        with connections['default'].cursor() as cursor:
+            cursor.execute("SELECT pg_get_serial_sequence(%s, 'id')", [table])
+            sequence = cursor.fetchone()[0]
+            cursor.execute(f'ALTER SEQUENCE {sequence} RESTART')
+
+        out = StringIO()
+        call_command('upgrade_custom_objects', '--dry-run', verbosity=1, stdout=out)
+        self.assertIn('Moved the id sequence of 1 table(s) past their rows (dry run).', out.getvalue())
+        with connections['default'].cursor() as cursor:
+            cursor.execute('SELECT pg_sequence_last_value(%s::regclass)', [sequence])
+            self.assertIsNone(cursor.fetchone()[0])
+
+        call_command('upgrade_custom_objects', verbosity=0, stdout=StringIO())
+
+        with event_tracking(self.request):
+            new = _model(cot).objects.create(name='gizmo-main')
+        self.assertEqual(new.pk, max(ids) + 1)
+
+        out = StringIO()
+        call_command('upgrade_custom_objects', verbosity=1, stdout=out)
+        self.assertNotIn('Moved the id sequence', out.getvalue())
+
     def test_upgrade_shares_main_id_sequence_with_table_synced_before(self):
         branch = _provision_branch('Branch synced before', 'iterative', self.user)
         with event_tracking(self.request):

@@ -206,9 +206,10 @@ def _heal_mixin_columns(sender, **kwargs):
         return
 
     try:
-        from netbox_custom_objects.mixin_migration import heal_all_branches, heal_all_cots
+        from netbox_custom_objects.mixin_migration import heal_all_branches, heal_all_cots, heal_main_id_sequences
 
         heal_all_cots(verbosity=kwargs.get('verbosity', 1))
+        heal_main_id_sequences(verbosity=kwargs.get('verbosity', 1))
         # No-ops (zero-result) when netbox-branching isn't installed -- see
         # heal_all_branches()'s own apps.is_installed() check.
         heal_all_branches(verbosity=kwargs.get('verbosity', 1))

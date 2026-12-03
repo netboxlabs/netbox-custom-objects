@@ -308,6 +308,33 @@ def _share_main_id_sequence(conn, table_name, dry_run=False):
     return True
 
 
+def _advance_main_id_sequence(table_name, dry_run=False):
+    """In main, move *table_name*'s id sequence past the ids of its rows, if it's behind them.
+
+    A merge replays a branch's objects with their ids.  For a type created in the branch, main
+    created the table at the merge, and before main continued the branch's sequence (see
+    _continue_branch_id_sequence()), its sequence started from 1, so creating objects failed
+    until it passed the merged ids.  Returns whether the sequence was (or, with *dry_run*,
+    would be) moved.
+    """
+    conn = connections[DEFAULT_DB_ALIAS]
+    with conn.cursor() as cursor:
+        table = _qualified_name(conn, cursor, table_name)
+        cursor.execute("SELECT pg_get_serial_sequence(%s, 'id')", [table])
+        sequence = cursor.fetchone()[0]
+        if not sequence:
+            return False
+        behind = (
+            f'FROM (SELECT max(id) AS used FROM {table}) s '
+            'WHERE used > COALESCE(pg_sequence_last_value(%s::regclass), 0)'
+        )
+        if dry_run:
+            cursor.execute(f'SELECT 1 {behind}', [sequence])
+        else:
+            cursor.execute(f'SELECT setval(%s, used) {behind}', [sequence, sequence])
+        return cursor.fetchone() is not None
+
+
 def _continue_branch_id_sequence(conn, table_name):
     """In main, while a branch merges, continue a table just created from the branch table's sequence.
 
