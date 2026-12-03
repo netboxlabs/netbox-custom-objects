@@ -341,3 +341,43 @@ class StaleThroughModelEvictionTestCase(CustomObjectsTestCase, TestCase):
             field.delete()
 
         self.assertEqual(cache.get(key), self.cot.pk)
+
+    def _recreate_devices_field_as_polymorphic(self):
+        return self.create_polymorphic_field(
+            self.cot,
+            [self.get_device_object_type(), self.get_prefix_object_type()],
+            name='devices',
+            type='multiobject',
+        )
+
+    def _check_polymorphic_through(self, field):
+        through_model = CustomObjectType.get_cached_through_model(self.cot.pk, field.through_model_name)
+        self.assertEqual(
+            {f.name for f in through_model._meta.concrete_fields}, {'id', 'source', 'content_type_id', 'object_id'}
+        )
+        self.assertTrue(self._registered(through_model))
+        self.assertFalse(through_model.objects.filter(content_type_id=1, object_id=1).exists())
+
+    def test_eviction_unregisters_through_model_of_field_added_again_as_polymorphic(self):
+        field = self._create_devices_field()
+        self._change_field_in_another_worker(field, field.delete)
+        field = self._recreate_devices_field_as_polymorphic()
+
+        stale_models.evict_deleted_models()
+
+        self.cot.get_model()
+        self._check_polymorphic_through(field)
+
+    def test_registered_through_model_of_another_shape_isnt_reused_for_polymorphic_field(self):
+        field = self._create_devices_field()
+        stale_through_model = apps.all_models[APP_LABEL][field.through_model_name.lower()]
+        field.delete()
+        field = self._recreate_devices_field_as_polymorphic()
+        # As left in a worker whose eviction signal was lost.
+        apps.all_models[APP_LABEL][field.through_model_name.lower()] = stale_through_model
+        CustomObjectType.clear_model_cache(self.cot.pk, all_branches=True)
+
+        self.cot.get_model()
+
+        self.assertFalse(self._registered(stale_through_model))
+        self._check_polymorphic_through(field)

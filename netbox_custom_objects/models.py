@@ -246,6 +246,20 @@ def _own_table_names(conn):
         return {row[0] for row in cursor.fetchall()}
 
 
+def _is_polymorphic_through(through_model, field_instance):
+    """Whether *through_model* is shaped for *field_instance*, a polymorphic Multi-object field.
+
+    A field deleted and added again under its name, as polymorphic, has a through model of the
+    same name.  A worker that didn't see the delete can still have the old one registered.
+    """
+    fields = {field.name for field in through_model._meta.concrete_fields}
+    return (
+        through_model._meta.db_table == field_instance.through_table_name
+        and {'source', 'content_type_id', 'object_id'} <= fields
+        and 'target' not in fields
+    )
+
+
 def _qualified_name(conn, cursor, name):
     """*name* qualified with *conn*'s current schema, so a statement can't reach main's schema."""
     cursor.execute('SELECT current_schema()')
@@ -2682,7 +2696,9 @@ class CustomObjectType(NetBoxModel):
             except LookupError:
                 pass
             else:
-                if self._is_branch_through(self.pk, through_model):
+                if self._is_branch_through(self.pk, through_model) or not _is_polymorphic_through(
+                    through_model, field_instance
+                ):
                     through_model = None
 
         if through_model is None:
