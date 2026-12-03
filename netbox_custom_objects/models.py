@@ -109,6 +109,7 @@ from utilities.data import deepmerge, get_config_value_ci
 from utilities.datetime import datetime_from_timestamp
 from utilities.exceptions import AbortRequest
 from utilities.object_types import object_type_name
+from utilities.querysets import RestrictedQuerySet
 from utilities.serialization import deserialize_object as _deserialize_object
 from utilities.string import title
 from utilities.validators import ColorValidator, validate_regex
@@ -1442,6 +1443,43 @@ def _load_generated_model(cot_id):
 copyreg.pickle(_GeneratedModelBase, _reduce_generated_model)
 
 
+def type_absent_from_context(model):
+    """
+    Whether *model*, a class built for a branch, is of a type the active context doesn't have.
+
+    A type created in a branch that hasn't been merged has no table in main or other branches,
+    but its class stays registered, as the app registry is process-wide.  So relations to it
+    are followed outside its branch too: by Django's deletion collector, and core's change
+    logging, when an object it points to is deleted.  Neither must read its table there.
+    """
+    branch_id = getattr(model, '_context_branch_id', None)
+    if branch_id is None:
+        return False
+    active_branch_id = CustomObjectType._active_branch_id()
+    if active_branch_id == branch_id:
+        return False
+    from .branching import _applying_branch
+
+    applying = _applying_branch.get()
+    if applying is not None and applying.pk == branch_id:
+        # Merging or reverting the branch: its types are being created or deleted in main.
+        return False
+    cot_id = model.custom_object_type_id
+    if CustomObjectType.get_cached_model(cot_id, active_branch_id) is not None:
+        return False
+    return not CustomObjectType.objects.filter(pk=cot_id).exists()
+
+
+class CustomObjectManager(models.Manager.from_queryset(RestrictedQuerySet)):
+    """Custom objects' manager: empty for a type the active context doesn't have."""
+
+    def get_queryset(self):
+        queryset = super().get_queryset()
+        if type_absent_from_context(self.model):
+            return queryset.none()
+        return queryset
+
+
 class CustomObject(
     OwnerMixin,
     BookmarksMixin,
@@ -1484,6 +1522,8 @@ class CustomObject(
     Attributes:
         _generated_table_model (property): Indicates this is a generated table model
     """
+
+    objects = CustomObjectManager()
 
     class Meta:
         abstract = True

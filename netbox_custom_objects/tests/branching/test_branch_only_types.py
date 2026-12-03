@@ -54,6 +54,70 @@ class BranchOnlyTypeTestCase(BranchingTestBase, _TestBase):
         with activate_branch(branch):
             self.assertEqual(object_type.model_class().objects.count(), 1)
 
+    def _create_type_pointing_to(self, branch, site, field_type):
+        """Create a type in *branch* whose object points to *site* through a field of *field_type*."""
+        with activate_branch(branch), event_tracking(_make_request(self.user)):
+            cot = CustomObjectType.objects.create(name='widget', slug='widget')
+            CustomObjectTypeField.objects.create(custom_object_type=cot, name='name', type='text', primary=True)
+            CustomObjectTypeField.objects.create(
+                custom_object_type=cot,
+                name='site',
+                type=field_type,
+                related_object_type=ObjectType.objects.get_for_model(Site),
+            )
+            obj = cot.get_model().objects.create(name='widget-1')
+            if field_type == 'object':
+                obj.site = Site.objects.get(pk=site.pk)
+                obj.save()
+            else:
+                obj.site.set([Site.objects.get(pk=site.pk)])
+        return cot, obj
+
+    def _check_main_deletes_site(self, field_type):
+        site = Site.objects.create(name='Site 1', slug='site-1')
+        branch = _provision_branch('Branch A', 'iterative', self.user)
+        cot, obj = self._create_type_pointing_to(branch, site, field_type)
+
+        with event_tracking(_make_request(self.user)):
+            Site.objects.get(pk=site.pk).delete()
+
+        self.assertFalse(Site.objects.filter(pk=site.pk).exists())
+        with activate_branch(branch):
+            # Main's deletion doesn't reach the branch.
+            self.assertTrue(Site.objects.filter(pk=site.pk).exists())
+            related = getattr(cot.get_model().objects.get(pk=obj.pk), 'site')
+            self.assertEqual(
+                related.pk if field_type == 'object' else [s.pk for s in related.all()],
+                site.pk if field_type == 'object' else [site.pk],
+            )
+
+    def test_main_deletes_object_a_branch_only_type_points_to(self):
+        self._check_main_deletes_site('object')
+
+    def test_main_deletes_object_a_branch_only_type_lists(self):
+        self._check_main_deletes_site('multiobject')
+
+    def test_branch_deletes_object_its_own_type_points_to(self):
+        site = Site.objects.create(name='Site 1', slug='site-1')
+        branch = _provision_branch('Branch A', 'iterative', self.user)
+        cot, obj = self._create_type_pointing_to(branch, site, 'object')
+
+        with activate_branch(branch), event_tracking(_make_request(self.user)):
+            Site.objects.get(pk=site.pk).delete()
+            self.assertIsNone(cot.get_model().objects.get(pk=obj.pk).site)
+
+        self.assertTrue(Site.objects.filter(pk=site.pk).exists())
+
+    def test_branch_only_type_has_no_objects_in_main(self):
+        branch = _provision_branch('Branch A', 'iterative', self.user)
+        cot = self._create_type_in(branch, 'widget')
+        with activate_branch(branch):
+            model = cot.get_model()
+
+        self.assertEqual(list(model.objects.all()), [])
+        with activate_branch(branch):
+            self.assertEqual(model.objects.count(), 1)
+
     def test_branch_only_type_has_no_model_in_other_branch(self):
         branch_a = _provision_branch('Branch A', 'iterative', self.user)
         branch_b = _provision_branch('Branch B', 'iterative', self.user)

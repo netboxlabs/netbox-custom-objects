@@ -148,6 +148,8 @@ def _related_objects(self, related_model, related_fields, objs):
     then raises "Cannot query 'X': Must be 'TableNModel' instance."; filtering by the
     target field's values runs the same query without that class check.
     """
+    if _type_absent_from_context(related_model):
+        return related_model._base_manager.using(self.using).none()
     in_branch = self.using != DEFAULT_DB_ALIAS and _is_through_model(related_model)
     if self.using != DEFAULT_DB_ALIAS and _branch_lacks_table(self, related_model, related_fields, objs):
         return related_model._base_manager.using(self.using).none()
@@ -161,6 +163,21 @@ def _related_objects(self, related_model, related_fields, objs):
         # A branch's through rows of custom objects are deleted by _BranchThroughRows.
         return related_model._base_manager.using(self.using).none()
     return _related_by_key(self, related_model, related_fields, objs)
+
+
+def _type_absent_from_context(related_model):
+    """Whether *related_model*, a custom object or through model, is of a type built for another
+    branch that the active context doesn't have; see ``models.type_absent_from_context()``."""
+    from netbox_custom_objects.models import type_absent_from_context
+
+    if _is_through_model(related_model):
+        try:
+            related_model = related_model._meta.get_field('source').related_model
+        except FieldDoesNotExist:
+            return False
+        if not isinstance(related_model, type):
+            return False
+    return _is_custom_object_model(related_model) and type_absent_from_context(related_model)
 
 
 def _related_by_key(collector, related_model, related_fields, objs):
