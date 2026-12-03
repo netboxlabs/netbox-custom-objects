@@ -308,6 +308,47 @@ def _share_main_id_sequence(conn, table_name, dry_run=False):
     return True
 
 
+def _advance_main_id_sequence(table_name, object_type_id=None, dry_run=False):
+    """In main, move *table_name*'s id sequence past the ids its type has handed out, if it's behind them.
+
+    A merge replays a branch's objects with their ids.  For a type created in the branch, main
+    created the table at the merge, and before main continued the branch's sequence (see
+    _continue_branch_id_sequence()), its sequence started from 1, so creating objects failed
+    until it passed the merged ids.  The ids of objects deleted again, which the change records
+    of *object_type_id* still hold, count too, so main doesn't reuse them.  The sequence never
+    moves backwards.  Returns whether the sequence was (or, with *dry_run*, would be) moved.
+    """
+    conn = connections[DEFAULT_DB_ALIAS]
+    with conn.cursor() as cursor:
+        # Main's own table is the one its search path finds; current_schema() can name another.
+        cursor.execute('SELECT to_regclass(%s)::text', [table_name])
+        table = cursor.fetchone()[0]
+        if not table:
+            return False
+        cursor.execute("SELECT pg_get_serial_sequence(%s, 'id')", [table])
+        sequence = cursor.fetchone()[0]
+        if not sequence:
+            return False
+        cursor.execute(f'SELECT last_value, is_called FROM {sequence}')
+        last_value, is_called = cursor.fetchone()
+        next_id = last_value + 1 if is_called else last_value
+        cursor.execute(f'SELECT max(id) FROM {table}')
+        used = [cursor.fetchone()[0]]
+        if object_type_id is not None:
+            cursor.execute(
+                f'SELECT max(changed_object_id) FROM {conn.ops.quote_name(ObjectChange._meta.db_table)} '
+                'WHERE changed_object_type_id = %s',
+                [object_type_id],
+            )
+            used.append(cursor.fetchone()[0])
+        used = max((i for i in used if i is not None), default=None)
+        if used is None or used < next_id:
+            return False
+        if not dry_run:
+            cursor.execute('SELECT setval(%s, %s)', [sequence, used])
+        return True
+
+
 def _continue_branch_id_sequence(conn, table_name):
     """In main, while a branch merges, continue a table just created from the branch table's sequence.
 

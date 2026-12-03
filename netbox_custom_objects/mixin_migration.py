@@ -9,6 +9,7 @@ missing that column.  This module provides:
   heal_all_cots(verbosity, dry_run)          — iterate over all COTs on one connection
   heal_branch(branch, verbosity, dry_run)    — heal_all_cots() against one Branch's schema
   heal_all_branches(verbosity, dry_run)      — heal_branch() for every live Branch
+  heal_main_id_sequences(verbosity, dry_run) — move main's id sequences past merged rows
   heal_unmasked_fields(cot, model, schema_conn)
                                               — add mixin columns unmasked by a
                                                 field rename/delete
@@ -33,7 +34,7 @@ Safety rules
 
 import logging
 
-from django.db import DEFAULT_DB_ALIAS, connections
+from django.db import DEFAULT_DB_ALIAS, connections, transaction
 
 from netbox_custom_objects.utilities import is_branching_enabled
 
@@ -426,6 +427,37 @@ def heal_id_sequences(using, verbosity=1, dry_run=False):
                 logger.info(
                     "upgrade_custom_objects: %s table %r to number its rows from main's id sequence",
                     'would change' if dry_run else 'changed',
+                    table_name,
+                )
+    return healed
+
+
+def heal_main_id_sequences(verbosity=1, dry_run=False, cots=None):
+    """
+    Move main's id sequence for each custom object table past the ids its type has handed out.
+
+    A type created in a branch and merged before main continued the branch's sequence was left
+    with a sequence behind the merged objects' ids; see _advance_main_id_sequence().  *cots*
+    limits this to those types.  A table that fails is logged and skipped.  Returns the number
+    of tables changed.
+    """
+    from netbox_custom_objects.models import CustomObjectType, _advance_main_id_sequence
+
+    healed = 0
+    for cot in CustomObjectType.objects.all() if cots is None else cots:
+        table_name = cot.get_database_table_name()
+        try:
+            with transaction.atomic():
+                moved = _advance_main_id_sequence(table_name, cot.object_type_id, dry_run=dry_run)
+        except Exception:
+            logger.exception("upgrade_custom_objects: couldn't check main's id sequence for table %r", table_name)
+            continue
+        if moved:
+            healed += 1
+            if verbosity >= 1:
+                logger.info(
+                    "upgrade_custom_objects: %s main's id sequence for table %r past its ids",
+                    'would move' if dry_run else 'moved',
                     table_name,
                 )
     return healed
