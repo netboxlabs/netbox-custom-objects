@@ -4,10 +4,11 @@ Syncing changes made in main into a branch, including changes made on both sides
 
 import unittest
 
-from django.db import connection, connections
+from django.db import connection, connections, transaction
 
 from core.models import ObjectType
 from dcim.models import Site
+from netbox_custom_objects import branching
 from netbox_custom_objects.models import (
     CustomObjectType,
     CustomObjectTypeField,
@@ -22,6 +23,7 @@ from .base import (
 )
 
 if HAS_BRANCHING:
+    from netbox_branching.models import Branch
     from netbox_branching.utilities import activate_branch
 
     from netbox.context_managers import event_tracking
@@ -483,6 +485,8 @@ class SyncLeavesNoMarkTestCase(BranchingTestBase, _TestBase):
         super().setUp()
         self.request = _make_request(self.user)
         self.addCleanup(CustomObjectType.clear_model_cache)
+        # These syncs skip post_sync, which leaves the branch marked.
+        self.addCleanup(branching.unmark_syncing_branch, sender=Branch)
 
     def _create_type(self, name):
         with event_tracking(self.request):
@@ -528,3 +532,23 @@ class SyncLeavesNoMarkTestCase(BranchingTestBase, _TestBase):
         branch.sync(user=self.user, commit=True)
         with activate_branch(branch):
             self.assertFalse(CustomObjectType.objects.filter(pk=cot.pk).exists())
+
+    def test_sync_status_read_once_per_transaction(self):
+        from netbox_branching.choices import BranchStatusChoices
+
+        branch = _provision_branch('Branch', 'iterative', self.user)
+        branching.mark_syncing_branch(sender=Branch, branch=branch)
+        Branch.objects.filter(pk=branch.pk).update(status=BranchStatusChoices.SYNCING)
+
+        class Rollback(Exception):
+            pass
+
+        with activate_branch(branch):
+            with self.assertRaises(Rollback), transaction.atomic():
+                self.assertTrue(branching.syncing_active_branch())
+                with self.assertNumQueries(0):
+                    self.assertTrue(branching.syncing_active_branch())
+                raise Rollback
+            # The sync's transaction rolled back, and netbox-branching restored the status.
+            Branch.objects.filter(pk=branch.pk).update(status=BranchStatusChoices.READY)
+            self.assertFalse(branching.syncing_active_branch())

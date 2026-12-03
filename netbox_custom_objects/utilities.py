@@ -6,7 +6,7 @@ from contextlib import contextmanager
 from django.apps import apps
 from django.core.exceptions import FieldDoesNotExist
 from django.db import DEFAULT_DB_ALIAS, connections
-from django.db.models import Q, QuerySet
+from django.db.models import Q, QuerySet, deletion
 from django.db.models.deletion import Collector
 
 from netbox_custom_objects.constants import APP_LABEL
@@ -150,10 +150,6 @@ def _related_objects(self, related_model, related_fields, objs):
     """
     if _type_absent_from_context(related_model):
         return related_model._base_manager.using(self.using).none()
-    if self.using != DEFAULT_DB_ALIAS:
-        related_model, related_fields = _syncing_branch_relation(related_model, related_fields)
-        if not related_fields:
-            return related_model._base_manager.using(self.using).none()
     in_branch = self.using != DEFAULT_DB_ALIAS and _is_through_model(related_model)
     if self.using != DEFAULT_DB_ALIAS and _branch_lacks_table(self, related_model, related_fields, objs):
         return related_model._base_manager.using(self.using).none()
@@ -169,36 +165,88 @@ def _related_objects(self, related_model, related_fields, objs):
     return _related_by_key(self, related_model, related_fields, objs)
 
 
-def _syncing_branch_relation(related_model, related_fields):
-    """
-    In a branch being synced, the branch's class for the type of *related_model*, a class main
-    built for a custom object type, and that class's fields matching *related_fields*.
+_real_candidate_relations = None
 
-    Main's class can have columns of fields main added after the deletion the sync replays,
-    which the branch's table doesn't have yet.  A field the branch's class lacks can't point
-    at anything in the branch.
+
+def _candidate_relations_to_delete(opts):
     """
-    if not _is_custom_object_model(related_model) or getattr(related_model, '_context_branch_id', None) is not None:
-        return related_model, related_fields
+    ``deletion.get_candidate_relations_to_delete()``, but in a branch being synced, the relations
+    as the branch's classes for custom object types define them.
+
+    A sync replays main's deletions in the branch through each type's class for the branch (see
+    ``CustomObjectsPluginConfig.get_model()``).  Only main's classes are registered, and Django
+    finds the relations to a class from the registered classes, so the relations to a branch's
+    class are main's class's, and the relations from a type are its main class's fields.  Those
+    can have columns or names the branch's table doesn't have yet, e.g. a field main added after
+    the deletion, or one the branch renamed.  Each is swapped for the branch's own field, matched
+    by id; a field the branch lacks can't point at anything in the branch.
+    """
+    relations = _real_candidate_relations(opts)
+    if not is_branching_enabled():
+        return relations
     from netbox_custom_objects.branching import syncing_active_branch
 
     if not syncing_active_branch():
-        return related_model, related_fields
-    try:
-        model = apps.get_model(related_model._meta.app_label, related_model._meta.model_name)
-    except LookupError:
-        return related_model, related_fields
-    if model is related_model:
-        return related_model, related_fields
-    fields = []
-    for field in related_fields:
-        try:
-            own_field = model._meta.get_field(field.name)
-        except FieldDoesNotExist:
+        return relations
+    model = opts.model
+    if _is_custom_object_model(model) and getattr(model, '_context_branch_id', None) is not None:
+        main_model = apps.all_models.get(APP_LABEL, {}).get(opts.model_name)
+        if main_model is not None and main_model is not model:
+            relations = _real_candidate_relations(main_model._meta)
+    branch_relations = []
+    for relation in relations:
+        related_model = relation.related_model
+        if not _is_custom_object_model(related_model) or getattr(related_model, '_context_branch_id', None) is not None:
+            branch_relations.append(relation)
             continue
-        if own_field.is_relation and own_field.related_model._meta.label == field.related_model._meta.label:
-            fields.append(own_field)
-    return model, fields
+        field = _branch_field(related_model, relation.field)
+        if field is not None:
+            branch_relations.append(field.remote_field)
+    return branch_relations
+
+
+def _branch_field(main_model, field):
+    """The field of the branch's class for *main_model*'s type that *field*, a relation of main's
+    class, is, or None if the branch's class doesn't have it; see
+    ``_candidate_relations_to_delete()``."""
+    try:
+        model = apps.get_model(main_model._meta.app_label, main_model._meta.model_name)
+    except LookupError:
+        return field
+    if model is main_model:
+        return field
+    field_ids = [
+        field_id
+        for field_id, entry in (getattr(main_model, '_field_objects', None) or {}).items()
+        if entry['name'] == field.name
+    ]
+    if field_ids:
+        entry = (getattr(model, '_field_objects', None) or {}).get(field_ids[0])
+        if entry is None:
+            return None
+        name = entry['name']
+    else:
+        name = field.name
+    try:
+        own_field = model._meta.get_field(name)
+    except FieldDoesNotExist:
+        return None
+    if (
+        own_field.is_relation
+        and own_field.related_model is not None
+        and own_field.related_model._meta.label == field.related_model._meta.label
+    ):
+        return own_field
+    return None
+
+
+def _through_source(model):
+    """The custom object type class *model*, a through model, belongs to, or None."""
+    try:
+        source = model._meta.get_field('source').related_model
+    except FieldDoesNotExist:
+        return None
+    return source if isinstance(source, type) else None
 
 
 def _type_absent_from_context(related_model):
@@ -207,11 +255,8 @@ def _type_absent_from_context(related_model):
     from netbox_custom_objects.models import type_absent_from_context
 
     if _is_through_model(related_model):
-        try:
-            related_model = related_model._meta.get_field('source').related_model
-        except FieldDoesNotExist:
-            return False
-        if not isinstance(related_model, type):
+        related_model = _through_source(related_model)
+        if related_model is None:
             return False
     return _is_custom_object_model(related_model) and type_absent_from_context(related_model)
 
@@ -287,12 +332,9 @@ def _branch_lacks_table(collector, related_model, related_fields, objs):
     """
     models = []
     if _is_through_model(related_model):
-        try:
-            source = related_model._meta.get_field('source').related_model
-        except FieldDoesNotExist:
-            source = None
+        source = _through_source(related_model)
         models = [related_model]
-        if isinstance(source, type) and _is_custom_object_model(source):
+        if source is not None and _is_custom_object_model(source):
             models.append(source)
     elif _is_custom_object_model(related_model):
         models = [related_model]
@@ -452,10 +494,13 @@ def install_collector_patch():
 
     Like ``install_clear_cache_suppressor()``, called once from AppConfig.ready().
     """
-    global _real_related_objects
+    global _real_candidate_relations, _real_related_objects
     if Collector.related_objects is not _related_objects:
         _real_related_objects = Collector.related_objects
         Collector.related_objects = _related_objects
+    if deletion.get_candidate_relations_to_delete is not _candidate_relations_to_delete:
+        _real_candidate_relations = deletion.get_candidate_relations_to_delete
+        deletion.get_candidate_relations_to_delete = _candidate_relations_to_delete
 
     collectors = [Collector]
     try:

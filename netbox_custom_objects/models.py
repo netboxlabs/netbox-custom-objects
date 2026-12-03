@@ -100,6 +100,7 @@ from netbox_custom_objects.utilities import (
     _is_custom_object_model,
     _is_through_model,
     _suppress_clear_cache,
+    _through_source,
     extract_cot_id_from_model_name,
     generate_model,
     is_branching_enabled,
@@ -614,7 +615,7 @@ class BranchSchemaDiffers(AbortRequest):
 def _describe_branch_table(model):
     """The custom object type, and for a through table its field, that *model*'s table belongs to."""
     if _is_through_model(model):
-        source = model._meta.get_field('source').related_model
+        source = _through_source(model)
         field_name = model._meta.db_table.removeprefix(f'{source._meta.db_table}_')
         return f'{source._meta.verbose_name}, field {field_name}'
     return str(model._meta.verbose_name)
@@ -1443,35 +1444,50 @@ def _load_generated_model(cot_id):
 copyreg.pickle(_GeneratedModelBase, _reduce_generated_model)
 
 
-def type_absent_from_context(model):
+def type_absent_from_context(model, using=None):
     """
-    Whether *model*, a class built for a branch, is of a type the active context doesn't have.
+    Whether *model*, a class built for a branch, is of a type the active context doesn't have,
+    or with *using* set to main's database, a type main doesn't have.
 
     A type created in a branch that hasn't been merged has no table in main or other branches,
     but its class stays registered, as the app registry is process-wide.  So relations to it
     are followed outside its branch too: by Django's deletion collector, and core's change
     logging, when an object it points to is deleted.  Neither must read its table there.
+    netbox-branching also reads main through the branch's class, e.g. in a sync.
     """
     branch_id = getattr(model, '_context_branch_id', None)
     if branch_id is None:
         return False
-    active_branch_id = CustomObjectType._active_branch_id()
-    if active_branch_id == branch_id:
+    context_branch_id = None if using == DEFAULT_DB_ALIAS else CustomObjectType._active_branch_id()
+    if context_branch_id == branch_id:
         return False
     cot_id = model.custom_object_type_id
-    if CustomObjectType.get_cached_model(cot_id, active_branch_id) is not None:
+    if CustomObjectType.get_cached_model(cot_id, context_branch_id) is not None:
         return False
     from .branching import applying_branch
 
     applying = applying_branch()
-    if applying is not None and applying.pk == branch_id:
+    if applying is not None and applying.pk == branch_id and context_branch_id is None:
         # Merging or reverting the branch creates or deletes its types in main, which has the
         # type while it has the table.
         return not _table_exists(model._meta.db_table)
-    return not CustomObjectType.objects.filter(pk=cot_id).exists()
+    object_types = CustomObjectType.objects
+    if context_branch_id is None:
+        object_types = object_types.using(DEFAULT_DB_ALIAS)
+    return not object_types.filter(pk=cot_id).exists()
 
 
-class CustomObjectManager(models.Manager.from_queryset(RestrictedQuerySet)):
+class CustomObjectQuerySet(RestrictedQuerySet):
+    """Custom objects' queryset: empty for a type the database it reads doesn't have."""
+
+    def using(self, alias):
+        queryset = super().using(alias)
+        if alias == DEFAULT_DB_ALIAS and type_absent_from_context(self.model, using=alias):
+            return queryset.none()
+        return queryset
+
+
+class CustomObjectManager(models.Manager.from_queryset(CustomObjectQuerySet)):
     """Custom objects' manager: empty for a type the active context doesn't have."""
 
     def get_queryset(self):

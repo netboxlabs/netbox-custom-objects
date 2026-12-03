@@ -10,7 +10,7 @@ from contextvars import ContextVar
 from functools import partial
 
 from django.apps import apps
-from django.db import connection
+from django.db import DEFAULT_DB_ALIAS, connection, connections, transaction
 from django.db.models.signals import pre_delete
 from django.db.utils import OperationalError, ProgrammingError
 
@@ -38,16 +38,23 @@ _syncing_branch = ContextVar('netbox_custom_objects_syncing_branch', default=Non
 _sync_classes = ContextVar('netbox_custom_objects_sync_classes', default=None)
 
 
+# The branch's SYNCING status, once read, while the transaction that read it lasts; see
+# syncing_active_branch().
+_sync_confirmed = ContextVar('netbox_custom_objects_sync_confirmed', default=None)
+
+
 def mark_syncing_branch(sender, branch, **kwargs):
     """netbox-branching's ``pre_sync`` receiver; see syncing_active_branch()."""
     _syncing_branch.set(branch.pk)
     _sync_classes.set({})
+    _sync_confirmed.set(None)
 
 
 def unmark_syncing_branch(sender, **kwargs):
     """Clear the branch context after a sync."""
     _syncing_branch.set(None)
     _sync_classes.set(None)
+    _sync_confirmed.set(None)
 
 
 def remember_sync_class(model):
@@ -123,7 +130,39 @@ def syncing_active_branch():
 
     if branch_id != CustomObjectType._active_branch_id():
         return False
-    return Branch.objects.filter(pk=branch_id, status=BranchStatusChoices.SYNCING).exists()
+    if _sync_still_confirmed(branch_id):
+        return True
+    if not Branch.objects.filter(pk=branch_id, status=BranchStatusChoices.SYNCING).exists():
+        return False
+    _confirm_sync(branch_id)
+    return True
+
+
+def _confirm_sync(branch_id):
+    """Remember that *branch_id* is syncing, for as long as the transaction that read it lasts.
+
+    netbox-branching replays a sync's changes in a transaction on main's database, and restores
+    the branch's status when the sync ends without committing.  Django drops an ``on_commit``
+    hook when its transaction rolls back, so a hook still pending means the sync is still on.
+    """
+    conn = connections[DEFAULT_DB_ALIAS]
+    if not conn.in_atomic_block:
+        return
+
+    def committed():
+        pass
+
+    transaction.on_commit(committed, using=DEFAULT_DB_ALIAS)
+    _sync_confirmed.set((branch_id, conn, committed))
+
+
+def _sync_still_confirmed(branch_id):
+    """Whether _confirm_sync() noted *branch_id* in a transaction that hasn't ended."""
+    confirmed = _sync_confirmed.get()
+    if confirmed is None or confirmed[0] != branch_id:
+        return False
+    _branch_id, conn, committed = confirmed
+    return conn.in_atomic_block and any(hook is committed for _sids, hook, *_rest in conn.run_on_commit)
 
 
 def applying_branch():

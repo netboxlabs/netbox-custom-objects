@@ -106,19 +106,6 @@ def _heal_branch_on_migrate(sender, branch, **kwargs):
         )
 
 
-def _share_relation_tree(branch_model, main_model):
-    """Give *branch_model*, a type's class for a branch, the relations to *main_model*.
-
-    Only main's classes are registered, and Django finds the relations to a class from the
-    registered classes, so the branch's class has none: deleting its objects would leave the
-    objects pointing at them alone.
-    """
-    tree = main_model._meta._relation_tree
-    if branch_model._meta.__dict__.get('_relation_tree') is not tree:
-        branch_model._meta._expire_cache(forward=False)
-        branch_model._meta.__dict__['_relation_tree'] = tree
-
-
 def _register_branching_hooks_once():
     """Register netbox-branching integration hooks at most once per process.
 
@@ -757,7 +744,6 @@ class CustomObjectsPluginConfig(PluginConfig):
                 except LookupError:
                     pass
                 else:
-                    _share_relation_tree(context_model, model)
                     remember_sync_class(context_model)
                     return context_model
             # A dynamic model built inside a transaction that then rolled back no

@@ -370,3 +370,36 @@ class BranchDeleteWithMainSchemaTestCase(BranchingTestBase, _TestBase):
         with activate_branch(branch):
             self.assertFalse(self._model(cot).objects.filter(pk=holder.pk).exists())
             self.assertIsNone(self._model(referrer).objects.get(name='referrer-1').holder_id)
+
+    def test_sync_replaying_deletion_a_branch_only_type_cascades_from(self):
+        branch = _provision_branch('Branch', 'iterative', self.user)
+        with activate_branch(branch), event_tracking(_make_request(self.user)):
+            cot = self._create_type()
+            self._add_site_field(cot, 'cascade')
+            holder = self._model(cot).objects.create(name='holder-1', site=Site.objects.get(pk=self.site.pk))
+        with event_tracking(self.request):
+            Site.objects.get(pk=self.site.pk).delete()
+
+        branch.sync(user=self.user, commit=True)
+        with activate_branch(branch):
+            self.assertFalse(Site.objects.filter(pk=self.site.pk).exists())
+            self.assertFalse(self._model(cot).objects.filter(pk=holder.pk).exists())
+
+    def test_sync_replaying_deletion_through_field_branch_renamed(self):
+        with event_tracking(self.request):
+            cot = self._create_type()
+            field = self._add_site_field(cot, 'set_null')
+            holder = self._model(cot).objects.create(name='holder-1', site=self.site)
+        branch = _provision_branch('Branch', 'iterative', self.user)
+        with activate_branch(branch), event_tracking(_make_request(self.user)):
+            field = CustomObjectTypeField.objects.get(pk=field.pk)
+            field.snapshot()
+            field.name = 'location'
+            field.save()
+        with event_tracking(self.request):
+            Site.objects.get(pk=self.site.pk).delete()
+        self._model(cot)
+
+        branch.sync(user=self.user, commit=True)
+        with activate_branch(branch):
+            self.assertIsNone(self._model(cot).objects.get(pk=holder.pk).location_id)
