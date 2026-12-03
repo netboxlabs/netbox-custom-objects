@@ -16,7 +16,7 @@ from django.db.utils import OperationalError, ProgrammingError
 
 from netbox.plugins import PluginConfig
 
-from .branching import merging_branch_model, syncing_branch_id
+from .branching import merging_branch_model, remember_sync_class, syncing_active_branch
 from .constants import APP_LABEL as APP_LABEL
 from .utilities import (
     extract_cot_id_from_model_name,
@@ -106,6 +106,19 @@ def _heal_branch_on_migrate(sender, branch, **kwargs):
         )
 
 
+def _share_relation_tree(branch_model, main_model):
+    """Give *branch_model*, a type's class for a branch, the relations to *main_model*.
+
+    Only main's classes are registered, and Django finds the relations to a class from the
+    registered classes, so the branch's class has none: deleting its objects would leave the
+    objects pointing at them alone.
+    """
+    tree = main_model._meta._relation_tree
+    if branch_model._meta.__dict__.get('_relation_tree') is not tree:
+        branch_model._meta._expire_cache(forward=False)
+        branch_model._meta.__dict__['_relation_tree'] = tree
+
+
 def _register_branching_hooks_once():
     """Register netbox-branching integration hooks at most once per process.
 
@@ -144,6 +157,7 @@ def _register_branching_hooks_once():
 
     from .branching import (
         add_custom_object_dependencies,
+        forward_sync_cascade,
         mark_applying_branch,
         mark_syncing_branch,
         objectchange_field_migrator,
@@ -161,6 +175,7 @@ def _register_branching_hooks_once():
         sig.connect(unmark_applying_branch, weak=False)
     pre_sync.connect(mark_syncing_branch, weak=False)
     post_sync.connect(unmark_syncing_branch, weak=False)
+    pre_delete.connect(forward_sync_cascade, weak=False)
     branching_post_migrate.connect(_heal_branch_on_migrate, weak=False)
     post_delete.connect(remove_unmerged_object_types, sender=Branch, weak=False)
 
@@ -735,8 +750,16 @@ class CustomObjectsPluginConfig(PluginConfig):
                     return self._get_context_model(model, model_name)
             elif context_branch_id is None and self._syncing_in_active_branch(model):
                 # Main's class can have columns of fields main added after the change the sync
-                # replays, which the branch's table doesn't have yet.
-                return self._get_context_model(model, model_name)
+                # replays, which the branch's table doesn't have yet.  A type the branch
+                # doesn't have, e.g. one it deleted, keeps main's class.
+                try:
+                    context_model = self._get_context_model(model, model_name)
+                except LookupError:
+                    pass
+                else:
+                    _share_relation_tree(context_model, model)
+                    remember_sync_class(context_model)
+                    return context_model
             # A dynamic model built inside a transaction that then rolled back no
             # longer matches its table; rebuild it (issue #767).  See
             # CustomObjectType.get_model() and _mark_registered_in_transaction.
@@ -793,14 +816,7 @@ class CustomObjectsPluginConfig(PluginConfig):
     @staticmethod
     def _syncing_in_active_branch(model):
         """Whether *model* is a type's class, and the active branch is being synced."""
-        if not isinstance(getattr(model, 'custom_object_type_id', None), int):
-            return False
-        branch_id = syncing_branch_id()
-        if branch_id is None:
-            return False
-        from .models import CustomObjectType
-
-        return branch_id == CustomObjectType._active_branch_id()
+        return isinstance(getattr(model, 'custom_object_type_id', None), int) and syncing_active_branch()
 
     def _get_context_model(self, model, model_name):
         """The active context's class for *model*, which was built for another branch.

@@ -473,3 +473,58 @@ class ObjectChangeBeforeFieldAddedSyncTestCase(BranchingTestBase, _TestBase):
         self._assert_branch_has(branch, ['holder-renamed'])
         with activate_branch(branch):
             self.assertEqual(self._model().objects.get(pk=self.holder.pk).rack, 'R1')
+
+
+@unittest.skipUnless(HAS_BRANCHING, 'netbox-branching is not installed')
+class SyncLeavesNoMarkTestCase(BranchingTestBase, _TestBase):
+    """A sync that doesn't complete leaves later lookups in the branch as they were."""
+
+    def setUp(self):
+        super().setUp()
+        self.request = _make_request(self.user)
+        self.addCleanup(CustomObjectType.clear_model_cache)
+
+    def _create_type(self, name):
+        with event_tracking(self.request):
+            cot = CustomObjectType.objects.create(name=name, slug=name)
+            CustomObjectTypeField.objects.create(custom_object_type=cot, name='name', type='text', primary=True)
+        model = cot.get_model()
+        return ObjectType.objects.get_for_model(model), model
+
+    def _assert_lookup_unchanged(self, branch, object_type, model):
+        with activate_branch(branch):
+            self.assertIs(object_type.model_class(), model)
+
+    def test_dry_run_sync(self):
+        branch = _provision_branch('Branch', 'iterative', self.user)
+        object_type, model = self._create_type('widget')
+
+        from utilities.exceptions import AbortTransaction
+
+        with self.assertRaises(AbortTransaction):
+            branch.sync(user=self.user, commit=False)
+        self._assert_lookup_unchanged(branch, object_type, model)
+
+    def test_sync_with_nothing_to_apply(self):
+        object_type, model = self._create_type('widget')
+        branch = _provision_branch('Branch', 'iterative', self.user)
+        branch.sync(user=self.user, commit=True)
+        self._assert_lookup_unchanged(branch, object_type, model)
+
+    def test_sync_of_type_branch_deleted(self):
+        with event_tracking(self.request):
+            cot = CustomObjectType.objects.create(name='widget', slug='widget')
+            CustomObjectTypeField.objects.create(custom_object_type=cot, name='name', type='text', primary=True)
+            widget = cot.get_model().objects.create(name='widget-1')
+        branch = _provision_branch('Branch', 'iterative', self.user)
+        with activate_branch(branch), event_tracking(_make_request(self.user)):
+            CustomObjectType.objects.get(pk=cot.pk).delete()
+        with event_tracking(self.request):
+            widget = CustomObjectType.objects.get(pk=cot.pk).get_model().objects.get(pk=widget.pk)
+            widget.snapshot()
+            widget.name = 'widget-renamed'
+            widget.save()
+
+        branch.sync(user=self.user, commit=True)
+        with activate_branch(branch):
+            self.assertFalse(CustomObjectType.objects.filter(pk=cot.pk).exists())

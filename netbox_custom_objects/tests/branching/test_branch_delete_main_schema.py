@@ -12,7 +12,7 @@ import unittest
 from django.db import connections
 from django.db.models.deletion import Collector
 
-from core.models import ObjectType
+from core.models import ObjectChange, ObjectType
 from dcim.models import Site
 from netbox_custom_objects.models import (
     BranchSchemaDiffers,
@@ -298,3 +298,75 @@ class BranchDeleteWithMainSchemaTestCase(BranchingTestBase, _TestBase):
                     [branch.schema_name, model._meta.db_table],
                 )
                 self.assertEqual(cursor.fetchone()[0], 'r')
+
+    def _branch_deletions_logged(self, branch, cot, pk):
+        return (
+            ObjectChange.objects.using(branch.connection_name)
+            .filter(
+                changed_object_type=ObjectType.objects.get_for_model(self._model(cot)),
+                changed_object_id=pk,
+                action='delete',
+            )
+            .count()
+        )
+
+    def test_sync_logs_cascade_of_branch_object_after_field_added(self):
+        with event_tracking(self.request):
+            cot = self._create_type()
+            self._add_site_field(cot, 'cascade')
+        branch = _provision_branch('Branch', 'iterative', self.user)
+        with activate_branch(branch), event_tracking(_make_request(self.user)):
+            holder = self._model(cot).objects.create(name='holder-branch', site=Site.objects.get(pk=self.site.pk))
+        with event_tracking(self.request):
+            CustomObjectTypeField.objects.create(custom_object_type=cot, name='notes', type='text')
+            Site.objects.get(pk=self.site.pk).delete()
+        self._model(cot)
+
+        branch.sync(user=self.user, commit=True)
+        with activate_branch(branch):
+            self.assertFalse(self._model(cot).objects.filter(pk=holder.pk).exists())
+        # The sync replays the field's creation first, which rebuilds the type's class.
+        self.assertEqual(self._branch_deletions_logged(branch, cot, holder.pk), 1)
+
+    def test_sync_logs_no_cascade_for_replayed_deletion_after_field_added(self):
+        with event_tracking(self.request):
+            cot = self._create_type()
+            holder = self._model(cot).objects.create(name='holder-1')
+        branch = _provision_branch('Branch', 'iterative', self.user)
+        with event_tracking(self.request):
+            CustomObjectTypeField.objects.create(custom_object_type=cot, name='notes', type='text')
+            self._model(cot).objects.get(pk=holder.pk).delete()
+        self._model(cot)
+
+        branch.sync(user=self.user, commit=True)
+        with activate_branch(branch):
+            self.assertFalse(self._model(cot).objects.filter(pk=holder.pk).exists())
+        # Main's own deletion isn't a cascade of the branch's.
+        self.assertEqual(self._branch_deletions_logged(branch, cot, holder.pk), 0)
+
+    def test_sync_cascade_clears_references_of_other_types(self):
+        with event_tracking(self.request):
+            cot = self._create_type()
+            self._add_site_field(cot, 'cascade')
+            referrer = self._create_type('referrer')
+            CustomObjectTypeField.objects.create(
+                custom_object_type=referrer,
+                name='holder',
+                type='object',
+                related_object_type=ObjectType.objects.get_for_model(self._model(cot)),
+                on_delete_behavior='set_null',
+            )
+            holder = self._model(cot).objects.create(name='holder-1', site=self.site)
+        branch = _provision_branch('Branch', 'iterative', self.user)
+        # Only the branch has the reference, so no change from main clears it.
+        with activate_branch(branch), event_tracking(_make_request(self.user)):
+            self._model(referrer).objects.create(name='referrer-1', holder=self._model(cot).objects.get(pk=holder.pk))
+        with event_tracking(self.request):
+            CustomObjectTypeField.objects.create(custom_object_type=cot, name='notes', type='text')
+            Site.objects.get(pk=self.site.pk).delete()
+        self._model(cot)
+
+        branch.sync(user=self.user, commit=True)
+        with activate_branch(branch):
+            self.assertFalse(self._model(cot).objects.filter(pk=holder.pk).exists())
+            self.assertIsNone(self._model(referrer).objects.get(name='referrer-1').holder_id)

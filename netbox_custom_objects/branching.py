@@ -3,12 +3,15 @@
 Registered from ``__init__.ready()`` only when netbox-branching is installed.
 """
 
+import inspect
 import logging
+import weakref
 from contextvars import ContextVar
 from functools import partial
 
 from django.apps import apps
 from django.db import connection
+from django.db.models.signals import pre_delete
 from django.db.utils import OperationalError, ProgrammingError
 
 logger = logging.getLogger(__name__)
@@ -27,29 +30,100 @@ def unmark_applying_branch(sender, **kwargs):
     _applying_branch.set(None)
 
 
-# The branch this process is syncing, if any; see syncing_branch_id().
+# The branch this process is syncing, if any; see syncing_active_branch().
 _syncing_branch = ContextVar('netbox_custom_objects_syncing_branch', default=None)
 
 
+# Each type's first class for the branch being synced, by type id; see forward_sync_cascade().
+_sync_classes = ContextVar('netbox_custom_objects_sync_classes', default=None)
+
+
 def mark_syncing_branch(sender, branch, **kwargs):
-    """netbox-branching's ``pre_sync`` receiver; see syncing_branch_id()."""
+    """netbox-branching's ``pre_sync`` receiver; see syncing_active_branch()."""
     _syncing_branch.set(branch.pk)
+    _sync_classes.set({})
 
 
 def unmark_syncing_branch(sender, **kwargs):
     """Clear the branch context after a sync."""
     _syncing_branch.set(None)
+    _sync_classes.set(None)
 
 
-def syncing_branch_id():
-    """The id of the branch this process is syncing, or None.
+def remember_sync_class(model):
+    """Note *model*, a type's class for the branch being synced, if it's the type's first."""
+    classes = _sync_classes.get()
+    if classes is not None:
+        classes.setdefault(model.custom_object_type_id, model)
+
+
+def _cascade_capture_receivers():
+    """netbox-branching's receivers that log the branch's own objects a replayed deletion
+    cascades to; connected only while a sync applies a deletion."""
+    receivers = []
+    for entry in pre_delete.receivers:
+        uid, receiver = entry[0][0], entry[1]
+        if isinstance(uid, str) and uid.startswith('_capture_cascade_'):
+            if isinstance(receiver, weakref.ReferenceType):
+                receiver = receiver()
+            if receiver is not None:
+                receivers.append(receiver)
+    return receivers
+
+
+def forward_sync_cascade(sender, instance, using, **kwargs):
+    """
+    ``pre_delete`` receiver: pass a deletion through a type's rebuilt class during a sync on to
+    netbox-branching's cascade logging, as a deletion through the type's first class.
+
+    During a sync, a type resolves to its class for the branch, which is rebuilt when the sync
+    replays a change to the type's fields.  netbox-branching logs the branch's own objects a
+    replayed deletion cascades to only if their class is one it looked up when the sync
+    started, so it would miss those deleted through the rebuilt class.
+    """
+    classes = _sync_classes.get()
+    if not classes:
+        return
+    first = classes.get(getattr(sender, 'custom_object_type_id', None))
+    if first is None or first is sender:
+        return
+    for receiver in _cascade_capture_receivers():
+        try:
+            params = inspect.signature(receiver).parameters
+            primary_model = params['_primary_model'].default
+            primary_pk = params['_primary_pk'].default
+        except (KeyError, TypeError, ValueError):
+            continue
+        # The object the replayed change deletes isn't a cascade.
+        if (
+            isinstance(primary_model, type)
+            and primary_model._meta.label == sender._meta.label
+            and instance.pk == primary_pk
+        ):
+            continue
+        receiver(sender=first, instance=instance, using=using, **kwargs)
+
+
+def syncing_active_branch():
+    """Whether the active branch is being synced, i.e. main's changes are being replayed in it.
 
     A sync replays main's changes in the branch through each type's class for the branch,
-    whose table lacks the columns of fields main added after the change.  A failed sync skips
-    ``post_sync``, so the id can outlive it; a lookup in that branch then gets the branch's
-    class, which matches its tables too.
+    whose table lacks the columns of fields main added after the change.  netbox-branching
+    skips ``post_sync`` when there's nothing to sync, on a dry run and when the sync fails, so
+    the branch's status, which it restores then, says whether the mark still holds.
     """
-    return _syncing_branch.get()
+    branch_id = _syncing_branch.get()
+    if branch_id is None:
+        return False
+
+    from netbox_branching.choices import BranchStatusChoices
+    from netbox_branching.models import Branch
+
+    from .models import CustomObjectType
+
+    if branch_id != CustomObjectType._active_branch_id():
+        return False
+    return Branch.objects.filter(pk=branch_id, status=BranchStatusChoices.SYNCING).exists()
 
 
 def applying_branch():

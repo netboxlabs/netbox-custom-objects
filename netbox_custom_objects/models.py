@@ -1458,15 +1458,16 @@ def type_absent_from_context(model):
     active_branch_id = CustomObjectType._active_branch_id()
     if active_branch_id == branch_id:
         return False
-    from .branching import _applying_branch
-
-    applying = _applying_branch.get()
-    if applying is not None and applying.pk == branch_id:
-        # Merging or reverting the branch: its types are being created or deleted in main.
-        return False
     cot_id = model.custom_object_type_id
     if CustomObjectType.get_cached_model(cot_id, active_branch_id) is not None:
         return False
+    from .branching import applying_branch
+
+    applying = applying_branch()
+    if applying is not None and applying.pk == branch_id:
+        # Merging or reverting the branch creates or deletes its types in main, which has the
+        # type while it has the table.
+        return not _table_exists(model._meta.db_table)
     return not CustomObjectType.objects.filter(pk=cot_id).exists()
 
 

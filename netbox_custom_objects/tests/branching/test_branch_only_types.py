@@ -118,6 +118,18 @@ class BranchOnlyTypeTestCase(BranchingTestBase, _TestBase):
         with activate_branch(branch):
             self.assertEqual(model.objects.count(), 1)
 
+    def test_main_deletes_object_after_merge_that_did_not_finish(self):
+        site = Site.objects.create(name='Site 1', slug='site-1')
+        branch = _provision_branch('Branch A', 'iterative', self.user)
+        self._create_type_pointing_to(branch, site, 'object')
+        # A merge that fails skips post_merge, which leaves the branch marked.
+        branching.mark_applying_branch(sender=Branch, branch=branch)
+        self.addCleanup(branching.unmark_applying_branch, sender=Branch)
+
+        with event_tracking(_make_request(self.user)):
+            Site.objects.get(pk=site.pk).delete()
+        self.assertFalse(Site.objects.filter(pk=site.pk).exists())
+
     def test_branch_only_type_has_no_model_in_other_branch(self):
         branch_a = _provision_branch('Branch A', 'iterative', self.user)
         branch_b = _provision_branch('Branch B', 'iterative', self.user)

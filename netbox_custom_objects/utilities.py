@@ -180,11 +180,9 @@ def _syncing_branch_relation(related_model, related_fields):
     """
     if not _is_custom_object_model(related_model) or getattr(related_model, '_context_branch_id', None) is not None:
         return related_model, related_fields
-    from netbox_custom_objects.branching import syncing_branch_id
-    from netbox_custom_objects.models import CustomObjectType
+    from netbox_custom_objects.branching import syncing_active_branch
 
-    branch_id = syncing_branch_id()
-    if branch_id is None or branch_id != CustomObjectType._active_branch_id():
+    if not syncing_active_branch():
         return related_model, related_fields
     try:
         model = apps.get_model(related_model._meta.app_label, related_model._meta.model_name)
