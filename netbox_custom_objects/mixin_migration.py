@@ -34,7 +34,7 @@ Safety rules
 
 import logging
 
-from django.db import DEFAULT_DB_ALIAS, connections
+from django.db import DEFAULT_DB_ALIAS, connections, transaction
 
 from netbox_custom_objects.utilities import is_branching_enabled
 
@@ -434,24 +434,29 @@ def heal_id_sequences(using, verbosity=1, dry_run=False):
 
 def heal_main_id_sequences(verbosity=1, dry_run=False, cots=None):
     """
-    Move main's id sequence for each custom object table past the ids of its rows.
+    Move main's id sequence for each custom object table past the ids its type has handed out.
 
     A type created in a branch and merged before main continued the branch's sequence was left
     with a sequence behind the merged objects' ids; see _advance_main_id_sequence().  *cots*
-    limits this to those types.  Returns the number of tables changed.
+    limits this to those types.  A table that fails is logged and skipped.  Returns the number
+    of tables changed.
     """
-    from netbox_custom_objects.models import CustomObjectType, _advance_main_id_sequence, _table_exists
+    from netbox_custom_objects.models import CustomObjectType, _advance_main_id_sequence
 
     healed = 0
     for cot in CustomObjectType.objects.all() if cots is None else cots:
         table_name = cot.get_database_table_name()
-        if not _table_exists(table_name):
+        try:
+            with transaction.atomic():
+                moved = _advance_main_id_sequence(table_name, cot.object_type_id, dry_run=dry_run)
+        except Exception:
+            logger.exception("upgrade_custom_objects: couldn't check main's id sequence for table %r", table_name)
             continue
-        if _advance_main_id_sequence(table_name, dry_run=dry_run):
+        if moved:
             healed += 1
             if verbosity >= 1:
                 logger.info(
-                    "upgrade_custom_objects: %s main's id sequence for table %r past its rows",
+                    "upgrade_custom_objects: %s main's id sequence for table %r past its ids",
                     'would move' if dry_run else 'moved',
                     table_name,
                 )

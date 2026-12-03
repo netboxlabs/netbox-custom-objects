@@ -8,6 +8,7 @@ merge.
 
 import unittest
 from io import StringIO
+from unittest import mock
 
 from django.core.management import call_command
 from django.db import connections
@@ -95,38 +96,100 @@ class ReplayedTableIdSequenceTestCase(BranchingTestBase, _TestBase):
             ['gadget-1', 'gadget-branch', 'gadget-main'],
         )
 
-    def test_upgrade_moves_main_id_sequence_past_type_merged_before(self):
-        branch = _provision_branch('Branch merged before', 'iterative', self.user)
+    def _merge_type_before_upgrade(self, name):
+        """
+        Merge a type created in a branch, as before main continued the branch's sequence: main's
+        sequence for the table never used.  Returns the type, its sequence and the greatest id
+        the branch handed out, including that of an object it deleted again.
+        """
+        branch = _provision_branch(f'Branch {name}', 'iterative', self.user)
         with activate_branch(branch), event_tracking(_make_request(self.user)):
-            cot = _create_type('gizmo')
+            cot = _create_type(name)
             model = cot.get_model()
-            ids = [model.objects.create(name=f'gizmo-{i}').pk for i in range(3)]
+            objects = [model.objects.create(name=f'{name}-{i}') for i in range(4)]
+            handed_out = objects[-1].pk
+            objects[-1].delete()
         branch.merge(user=self.user, commit=True)
         branch.delete()
 
-        # As a merge made the table before the upgrade: main's sequence was never used.
-        table = cot.get_database_table_name()
         with connections['default'].cursor() as cursor:
-            cursor.execute("SELECT pg_get_serial_sequence(%s, 'id')", [table])
+            cursor.execute("SELECT pg_get_serial_sequence(%s, 'id')", [cot.get_database_table_name()])
             sequence = cursor.fetchone()[0]
             cursor.execute(f'ALTER SEQUENCE {sequence} RESTART')
+        return cot, sequence, handed_out
+
+    def _create_in_main(self, cot):
+        with event_tracking(self.request):
+            return _model(cot).objects.create(name='created-in-main')
+
+    def test_upgrade_moves_main_id_sequence_past_type_merged_before(self):
+        cot, sequence, handed_out = self._merge_type_before_upgrade('gizmo')
 
         out = StringIO()
         call_command('upgrade_custom_objects', '--dry-run', verbosity=1, stdout=out)
-        self.assertIn('Moved the id sequence of 1 table(s) past their rows (dry run).', out.getvalue())
+        self.assertIn('Would move the id sequence of 1 table(s) past their ids.', out.getvalue())
         with connections['default'].cursor() as cursor:
             cursor.execute('SELECT pg_sequence_last_value(%s::regclass)', [sequence])
             self.assertIsNone(cursor.fetchone()[0])
 
         call_command('upgrade_custom_objects', verbosity=0, stdout=StringIO())
 
-        with event_tracking(self.request):
-            new = _model(cot).objects.create(name='gizmo-main')
-        self.assertEqual(new.pk, max(ids) + 1)
+        # Past the deleted object's id too, so its change records don't show up in a new object's history.
+        self.assertEqual(self._create_in_main(cot).pk, handed_out + 1)
 
         out = StringIO()
         call_command('upgrade_custom_objects', verbosity=1, stdout=out)
-        self.assertNotIn('Moved the id sequence', out.getvalue())
+        self.assertNotIn('id sequence', out.getvalue())
+
+    def test_upgrade_of_one_type_moves_its_main_id_sequence(self):
+        cot, _sequence, handed_out = self._merge_type_before_upgrade('gizmo')
+
+        out = StringIO()
+        call_command('upgrade_custom_objects', '--cot', cot.name, verbosity=1, stdout=out)
+
+        self.assertIn('Moved the id sequence of 1 table(s) past their ids.', out.getvalue())
+        self.assertEqual(self._create_in_main(cot).pk, handed_out + 1)
+
+    def test_migrate_moves_main_id_sequence(self):
+        import netbox_custom_objects
+
+        cot, _sequence, handed_out = self._merge_type_before_upgrade('gizmo')
+
+        with mock.patch.object(netbox_custom_objects, '_heal_ran', False):
+            netbox_custom_objects._heal_mixin_columns(sender=None, verbosity=0)
+
+        self.assertEqual(self._create_in_main(cot).pk, handed_out + 1)
+
+    def test_upgrade_moves_main_id_sequence_when_current_schema_isnt_main(self):
+        cot, _sequence, handed_out = self._merge_type_before_upgrade('gizmo')
+        # As when a schema is named after the database user: current_schema() names it, while
+        # main's tables are found further down the search path.
+        with connections['default'].cursor() as cursor:
+            cursor.execute('SHOW search_path')
+            search_path = cursor.fetchone()[0]
+            cursor.execute('CREATE SCHEMA co_test_user_schema')
+            cursor.execute(f'SET search_path TO co_test_user_schema, {search_path}')
+        self.addCleanup(self._drop_schema, 'co_test_user_schema', search_path)
+
+        call_command('upgrade_custom_objects', verbosity=0, stdout=StringIO())
+
+        self.assertEqual(self._create_in_main(cot).pk, handed_out + 1)
+
+    def _drop_schema(self, schema, search_path):
+        with connections['default'].cursor() as cursor:
+            cursor.execute(f'SET search_path TO {search_path}')
+            cursor.execute(f'DROP SCHEMA {schema}')
+
+    def test_upgrade_leaves_main_id_sequence_ahead_of_ids(self):
+        cot, sequence, _handed_out = self._merge_type_before_upgrade('gizmo')
+        with connections['default'].cursor() as cursor:
+            cursor.execute('SELECT setval(%s, 1000, false)', [sequence])
+
+        out = StringIO()
+        call_command('upgrade_custom_objects', verbosity=1, stdout=out)
+
+        self.assertNotIn('id sequence', out.getvalue())
+        self.assertEqual(self._create_in_main(cot).pk, 1000)
 
     def test_upgrade_shares_main_id_sequence_with_table_synced_before(self):
         branch = _provision_branch('Branch synced before', 'iterative', self.user)

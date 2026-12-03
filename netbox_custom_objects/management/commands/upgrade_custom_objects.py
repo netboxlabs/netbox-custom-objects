@@ -88,17 +88,17 @@ class Command(BaseCommand):
             dry_run,
         )
 
-        self._heal_id_sequences(dry_run, verbosity)
         self._heal_branches(dry_run, verbosity)
+        self._heal_id_sequences(dry_run, verbosity)
 
     def _heal_id_sequences(self, dry_run, verbosity, cots=None):
-        """Move main's id sequences past the rows a merge numbered beyond them."""
+        """Move main's id sequences past the ids a merge handed out beyond them."""
         from netbox_custom_objects.mixin_migration import heal_main_id_sequences
 
         moved = heal_main_id_sequences(verbosity=verbosity, dry_run=dry_run, cots=cots)
         if moved:
-            tag = ' (dry run)' if dry_run else ''
-            self.stdout.write(self.style.SUCCESS(f'Moved the id sequence of {moved} table(s) past their rows{tag}.'))
+            verb = 'Would move' if dry_run else 'Moved'
+            self.stdout.write(self.style.SUCCESS(f'{verb} the id sequence of {moved} table(s) past their ids.'))
 
     def _heal_branches(self, dry_run, verbosity):
         """
