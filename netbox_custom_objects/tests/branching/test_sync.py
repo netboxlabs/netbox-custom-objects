@@ -4,10 +4,11 @@ Syncing changes made in main into a branch, including changes made on both sides
 
 import unittest
 
-from django.db import connection, connections
+from django.db import connection, connections, transaction
 
 from core.models import ObjectType
 from dcim.models import Site
+from netbox_custom_objects import branching
 from netbox_custom_objects.models import (
     CustomObjectType,
     CustomObjectTypeField,
@@ -22,6 +23,7 @@ from .base import (
 )
 
 if HAS_BRANCHING:
+    from netbox_branching.models import Branch
     from netbox_branching.utilities import activate_branch
 
     from netbox.context_managers import event_tracking
@@ -395,3 +397,158 @@ class ConcurrentEditSyncTestCase(BranchingTestBase, _TestBase):
         self.assertIn('main_alpha', branch_cols, 'Branch column must converge to main_alpha after sync')
         self.assertNotIn('branch_alpha', branch_cols, 'branch_alpha column must be gone after sync')
         self.assertNotIn('alpha', branch_cols, 'alpha column must be gone after sync')
+
+
+@unittest.skipUnless(HAS_BRANCHING, 'netbox-branching is not installed')
+class ObjectChangeBeforeFieldAddedSyncTestCase(BranchingTestBase, _TestBase):
+    """A sync replays changes to custom objects that main made before adding a field to their type."""
+
+    def setUp(self):
+        super().setUp()
+        self.request = _make_request(self.user)
+        with event_tracking(self.request):
+            self.cot = CustomObjectType.objects.create(name='holder', slug='holder')
+            CustomObjectTypeField.objects.create(custom_object_type=self.cot, name='name', type='text', primary=True)
+            self.holder = self._model().objects.create(name='holder-1')
+        self.addCleanup(CustomObjectType.clear_model_cache)
+
+    def _model(self):
+        return CustomObjectType.objects.get(pk=self.cot.pk).get_model()
+
+    def _add_notes_field(self):
+        CustomObjectTypeField.objects.create(custom_object_type=self.cot, name='notes', type='text')
+        self._model()
+
+    def _assert_branch_has(self, branch, names):
+        with activate_branch(branch):
+            model = self._model()
+            self.assertIn('notes', {field.name for field in model._meta.fields})
+            self.assertEqual(sorted(model.objects.values_list('name', flat=True)), names)
+
+    def test_sync_replays_update_made_before_field_added(self):
+        branch = _provision_branch('Branch', 'iterative', self.user)
+        with event_tracking(self.request):
+            holder = self._model().objects.get(pk=self.holder.pk)
+            holder.snapshot()
+            holder.name = 'holder-renamed'
+            holder.save()
+            self._add_notes_field()
+
+        branch.sync(user=self.user, commit=True)
+        self._assert_branch_has(branch, ['holder-renamed'])
+
+    def test_sync_replays_creation_made_before_field_added(self):
+        branch = _provision_branch('Branch', 'iterative', self.user)
+        with event_tracking(self.request):
+            self._model().objects.create(name='holder-2')
+            self._add_notes_field()
+
+        branch.sync(user=self.user, commit=True)
+        self._assert_branch_has(branch, ['holder-1', 'holder-2'])
+
+    def test_sync_replays_deletion_made_before_field_added(self):
+        branch = _provision_branch('Branch', 'iterative', self.user)
+        with event_tracking(self.request):
+            self._model().objects.get(pk=self.holder.pk).delete()
+            self._add_notes_field()
+
+        branch.sync(user=self.user, commit=True)
+        self._assert_branch_has(branch, [])
+
+    def test_sync_replays_update_made_before_field_added_to_object_branch_changed(self):
+        with event_tracking(self.request):
+            CustomObjectTypeField.objects.create(custom_object_type=self.cot, name='rack', type='text')
+        branch = _provision_branch('Branch', 'iterative', self.user)
+        with activate_branch(branch), event_tracking(_make_request(self.user)):
+            holder = self._model().objects.get(pk=self.holder.pk)
+            holder.snapshot()
+            holder.rack = 'R1'
+            holder.save()
+        with event_tracking(self.request):
+            holder = self._model().objects.get(pk=self.holder.pk)
+            holder.snapshot()
+            holder.name = 'holder-renamed'
+            holder.save()
+            self._add_notes_field()
+
+        branch.sync(user=self.user, commit=True)
+        self._assert_branch_has(branch, ['holder-renamed'])
+        with activate_branch(branch):
+            self.assertEqual(self._model().objects.get(pk=self.holder.pk).rack, 'R1')
+
+
+@unittest.skipUnless(HAS_BRANCHING, 'netbox-branching is not installed')
+class SyncLeavesNoMarkTestCase(BranchingTestBase, _TestBase):
+    """A sync that doesn't complete leaves later lookups in the branch as they were."""
+
+    def setUp(self):
+        super().setUp()
+        self.request = _make_request(self.user)
+        self.addCleanup(CustomObjectType.clear_model_cache)
+        # These syncs skip post_sync, which leaves the branch marked.
+        self.addCleanup(branching.unmark_syncing_branch, sender=Branch)
+
+    def _create_type(self, name):
+        with event_tracking(self.request):
+            cot = CustomObjectType.objects.create(name=name, slug=name)
+            CustomObjectTypeField.objects.create(custom_object_type=cot, name='name', type='text', primary=True)
+        model = cot.get_model()
+        return ObjectType.objects.get_for_model(model), model
+
+    def _assert_lookup_unchanged(self, branch, object_type, model):
+        with activate_branch(branch):
+            self.assertIs(object_type.model_class(), model)
+
+    def test_dry_run_sync(self):
+        branch = _provision_branch('Branch', 'iterative', self.user)
+        object_type, model = self._create_type('widget')
+
+        from utilities.exceptions import AbortTransaction
+
+        with self.assertRaises(AbortTransaction):
+            branch.sync(user=self.user, commit=False)
+        self._assert_lookup_unchanged(branch, object_type, model)
+
+    def test_sync_with_nothing_to_apply(self):
+        object_type, model = self._create_type('widget')
+        branch = _provision_branch('Branch', 'iterative', self.user)
+        branch.sync(user=self.user, commit=True)
+        self._assert_lookup_unchanged(branch, object_type, model)
+
+    def test_sync_of_type_branch_deleted(self):
+        with event_tracking(self.request):
+            cot = CustomObjectType.objects.create(name='widget', slug='widget')
+            CustomObjectTypeField.objects.create(custom_object_type=cot, name='name', type='text', primary=True)
+            widget = cot.get_model().objects.create(name='widget-1')
+        branch = _provision_branch('Branch', 'iterative', self.user)
+        with activate_branch(branch), event_tracking(_make_request(self.user)):
+            CustomObjectType.objects.get(pk=cot.pk).delete()
+        with event_tracking(self.request):
+            widget = CustomObjectType.objects.get(pk=cot.pk).get_model().objects.get(pk=widget.pk)
+            widget.snapshot()
+            widget.name = 'widget-renamed'
+            widget.save()
+
+        branch.sync(user=self.user, commit=True)
+        with activate_branch(branch):
+            self.assertFalse(CustomObjectType.objects.filter(pk=cot.pk).exists())
+
+    def test_sync_status_read_once_per_transaction(self):
+        from netbox_branching.choices import BranchStatusChoices
+
+        branch = _provision_branch('Branch', 'iterative', self.user)
+        branching.mark_syncing_branch(sender=Branch, branch=branch)
+        Branch.objects.filter(pk=branch.pk).update(status=BranchStatusChoices.SYNCING)
+
+        class Rollback(Exception):
+            pass
+
+        with activate_branch(branch):
+            with self.assertRaises(Rollback), transaction.atomic():
+                self.assertTrue(branching.syncing_active_branch())
+                with self.assertNumQueries(0):
+                    self.assertTrue(branching.syncing_active_branch())
+                raise Rollback
+            # The sync's transaction rolled back, and netbox-branching restored the status.
+            Branch.objects.filter(pk=branch.pk).update(status=BranchStatusChoices.READY)
+            self.assertFalse(branching.syncing_active_branch())
