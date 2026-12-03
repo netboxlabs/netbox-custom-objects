@@ -360,11 +360,15 @@ class StaleThroughModelEvictionTestCase(CustomObjectsTestCase, TestCase):
 
     def test_eviction_unregisters_through_model_of_field_added_again_as_polymorphic(self):
         field = self._create_devices_field()
-        self._change_field_in_another_worker(field, field.delete)
+        stale_through_model = self._change_field_in_another_worker(field, field.delete)
         field = self._recreate_devices_field_as_polymorphic()
+        # Recreating the field here registered its new class; a worker that
+        # didn't recreate it still has the old one.
+        apps.all_models[APP_LABEL][field.through_model_name.lower()] = stale_through_model
 
         stale_models.evict_deleted_models()
 
+        self.assertFalse(self._registered(stale_through_model))
         self.cot.get_model()
         self._check_polymorphic_through(field)
 
