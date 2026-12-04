@@ -2,11 +2,17 @@
 
 ## v1.0.1 (2026-12-04)
 
+### Upgrade Notes
+
+- Polymorphic Multi-object fields need netbox-branching 1.2.4 or later (which requires NetBox 4.7) to get their own copy in a new branch. Branches created before upgrading still write these fields' changes to main; merge or delete them.
+- While Custom Objects models are in netbox-branching's `exempt_models`, schema changes made in a branch are now refused (`netbox_custom_objects.W004`).
+- 39 more field names are now reserved, including `display`, `format`, `page`, `search`, `start` and `url`. Creating a field or applying a schema document with one of these names now fails. Existing fields keep working; `migrate` lists them as `netbox_custom_objects.W005` warnings. See [Reserved Field Names](upgrading.md#reserved-field-names).
+
 ### Bug Fixes
 
 **Branching**
 
-This release fixes many problems with using Custom Objects with [netbox-branching](branching.md). Polymorphic Multi-object fields need netbox-branching 1.2.4 or later to get their own copy in a new branch.
+This release fixes many problems with using Custom Objects with [netbox-branching](branching.md).
 
 - [#783](https://github.com/netboxlabs/netbox-custom-objects/issues/783) - A database error while setting a Multi-object field's values aborted the whole branch merge or sync
 - [#793](https://github.com/netboxlabs/netbox-custom-objects/issues/793) - Merging a branch rebuilt the type's model for every custom object it created
