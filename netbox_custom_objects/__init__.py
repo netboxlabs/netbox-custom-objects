@@ -1,6 +1,6 @@
 __author__ = 'NetBox Labs'
 __email__ = 'support@netboxlabs.com'
-__version__ = '1.0.0'
+__version__ = '1.0.1'
 
 import contextvars
 import logging

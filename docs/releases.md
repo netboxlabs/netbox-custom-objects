@@ -1,5 +1,71 @@
 # Releases
 
+## v1.0.1 (2026-12-04)
+
+### Bug Fixes
+
+**Branching**
+
+This release fixes many problems with using Custom Objects with [netbox-branching](branching.md). Polymorphic Multi-object fields need netbox-branching 1.2.4 or later to get their own copy in a new branch.
+
+- [#783](https://github.com/netboxlabs/netbox-custom-objects/issues/783) - A database error while setting a Multi-object field's values aborted the whole branch merge or sync
+- [#793](https://github.com/netboxlabs/netbox-custom-objects/issues/793) - Merging a branch rebuilt the type's model for every custom object it created
+- [#818](https://github.com/netboxlabs/netbox-custom-objects/issues/818) - Querying or assigning an object field by instance failed in main after a branch had been used ("Must be a TableNModel instance")
+- [#838](https://github.com/netboxlabs/netbox-custom-objects/issues/838) - Deleting a Multi-object field in a branch broke the field in main
+- [#839](https://github.com/netboxlabs/netbox-custom-objects/issues/839) - Changes to a polymorphic Multi-object field made in a branch were written to main
+- [#988](https://github.com/netboxlabs/netbox-custom-objects/issues/988) - Adding a field failed with a `schema_id` unique violation after merging a branch that added fields
+- [#1030](https://github.com/netboxlabs/netbox-custom-objects/issues/1030) - Changing a Custom Object Type in a branch caused HTTP 500 errors in main when the type models were exempt from branching
+- [#1037](https://github.com/netboxlabs/netbox-custom-objects/issues/1037) - Merging a branch failed when it changed an existing object's polymorphic Multi-object field
+- [#1042](https://github.com/netboxlabs/netbox-custom-objects/issues/1042) - Editing a choice set while a branch was active left main's custom objects with the old choices
+- [#1043](https://github.com/netboxlabs/netbox-custom-objects/issues/1043) - Merging a branch dropped the value of a field added in the branch on objects that existed before the branch
+- [#1044](https://github.com/netboxlabs/netbox-custom-objects/issues/1044) - After merging or syncing a new type, creating an object of that type failed with a duplicate key error on `custom_objects_N_pkey`
+- [#1045](https://github.com/netboxlabs/netbox-custom-objects/issues/1045) - Provisioning a branch failed with "relation does not exist" after a process loaded a type created in an unmerged branch
+- [#1047](https://github.com/netboxlabs/netbox-custom-objects/issues/1047) - Deleting a type in main while a branch had changes to its objects left the branch unable to sync or merge; the delete is now refused
+- [#1048](https://github.com/netboxlabs/netbox-custom-objects/issues/1048) - Deleting a type in a branch left its reverse accessor on the target type, which then read main's rows
+- [#1060](https://github.com/netboxlabs/netbox-custom-objects/issues/1060) - A squash merge dropped Multi-object values for a field added in the branch if the field was edited after the object was created
+- [#1063](https://github.com/netboxlabs/netbox-custom-objects/issues/1063) - Deleting an object in main failed when a type created in an unmerged branch pointed to it
+- [#1066](https://github.com/netboxlabs/netbox-custom-objects/issues/1066) - Multi-object fields added in main weren't copied into a branch on sync, so the branch's changes to them were written to main
+- [#1067](https://github.com/netboxlabs/netbox-custom-objects/issues/1067) - Deleting a custom object in a branch failed with IntegrityError when a Multi-object field added in the branch had values
+- [#1070](https://github.com/netboxlabs/netbox-custom-objects/issues/1070) - Deleting an object in a branch could change main's custom objects when the branch didn't have their latest schema
+- [#1076](https://github.com/netboxlabs/netbox-custom-objects/issues/1076) - A Multi-object field between two types added in a branch put its reverse accessor on main's model
+- [#1085](https://github.com/netboxlabs/netbox-custom-objects/issues/1085) - Creating an object failed with a duplicate key error for a type merged before this release once its branch was deleted; `migrate` now repairs the id sequences
+
+**Fields and Types**
+
+- [#777](https://github.com/netboxlabs/netbox-custom-objects/issues/777) - URL fields were validated differently in the UI form, the model and the REST API
+- [#779](https://github.com/netboxlabs/netbox-custom-objects/issues/779) - Self-referential Multi-object fields became symmetrical and lost their reverse relation name
+- [#780](https://github.com/netboxlabs/netbox-custom-objects/issues/780) - Saving a field as primary didn't demote the type's other primary field through the REST API
+- [#827](https://github.com/netboxlabs/netbox-custom-objects/issues/827) - Applying a schema document skipped validation, so reserved field names, invalid defaults and the type limit weren't enforced
+- [#828](https://github.com/netboxlabs/netbox-custom-objects/issues/828) - A field named like a list query parameter (`limit`, `offset`, `q`, `ordering`, …) broke filtering and pagination
+- [#848](https://github.com/netboxlabs/netbox-custom-objects/issues/848) - Renaming an object field's reverse relation name left the old one on the related model
+- [#936](https://github.com/netboxlabs/netbox-custom-objects/issues/936) - The REST API and schema apply could give a Custom Object Type two primary fields
+- [#1054](https://github.com/netboxlabs/netbox-custom-objects/issues/1054) - Recreating a Multi-object field as polymorphic reused the old table and broke the related objects' detail pages
+- [#1080](https://github.com/netboxlabs/netbox-custom-objects/issues/1080) - A field named `url` replaced the object's REST API hyperlink
+
+**UI, REST API and Filtering**
+
+- [#841](https://github.com/netboxlabs/netbox-custom-objects/issues/841) - A Custom Object Type could be listed twice in a related object's "Related Objects" panel
+- [#851](https://github.com/netboxlabs/netbox-custom-objects/issues/851) - Object list columns were headed with the field's name instead of its label
+- [#869](https://github.com/netboxlabs/netbox-custom-objects/issues/869) - The REST API returned HTTP 500 for objects with an object field to a model without a REST API serializer
+- [#989](https://github.com/netboxlabs/netbox-custom-objects/issues/989) - Field filters accepted only one value, and date filters had no lookup suffixes such as `__gte`
+- [#993](https://github.com/netboxlabs/netbox-custom-objects/issues/993) - The primary field's list column showed the display expression instead of the field's value
+- [#996](https://github.com/netboxlabs/netbox-custom-objects/issues/996) - A list opened from a Related Objects link didn't show its filter
+- [#997](https://github.com/netboxlabs/netbox-custom-objects/issues/997) - CSV exports contained HTML links and extra empty columns
+- [#1012](https://github.com/netboxlabs/netbox-custom-objects/issues/1012) - The changelog API raised AttributeError in `serializer_resolver` for changes to custom objects
+- [#1014](https://github.com/netboxlabs/netbox-custom-objects/issues/1014) - JSON field filters only did a substring match and ignored lookup suffixes
+- [#1038](https://github.com/netboxlabs/netbox-custom-objects/issues/1038) - A related object filter with nested values could be saved, then broke the type's list page with a server error
+- [#1051](https://github.com/netboxlabs/netbox-custom-objects/issues/1051) - Deleting a protected custom object raised TypeError, and GraphQL requests redirected to the login page, on upcoming NetBox releases
+
+**Multiple Workers and Caching**
+
+- [#782](https://github.com/netboxlabs/netbox-custom-objects/issues/782) - Deleting a type disconnected NetBox's delete handler for every thread while it ran
+- [#785](https://github.com/netboxlabs/netbox-custom-objects/issues/785) - Stale polymorphic reverse accessors stayed in other workers
+- [#795](https://github.com/netboxlabs/netbox-custom-objects/issues/795) - Stale type instances triggered unneeded model rebuilds
+- [#840](https://github.com/netboxlabs/netbox-custom-objects/issues/840) - After a Multi-object field was deleted, deleting a related object in another worker failed with "relation … does not exist"
+- [#1017](https://github.com/netboxlabs/netbox-custom-objects/issues/1017) - Enqueuing webhooks failed with PicklingError "not the same object as Table<N>Model" after another process changed the type
+
+---
+
 ## v1.0.0 (2026-10-30)
 
 ### New Features
