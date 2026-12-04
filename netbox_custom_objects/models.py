@@ -2682,16 +2682,17 @@ class CustomObjectType(NetBoxModel):
             except LookupError:
                 pass
             else:
-                if self._is_branch_through(self.pk, through_model):
+                if self._is_branch_through(self.pk, through_model) or not self._is_polymorphic_through(
+                    through_model, field_instance
+                ):
                     through_model = None
 
         if through_model is None:
             field_type_obj = FIELD_TYPE_CLASS[CustomFieldTypeChoices.TYPE_MULTIOBJECT]()
+            # Building it registers it, replacing any class of the same name.
             through_model = field_type_obj.get_polymorphic_through_model(
                 field_instance, f'{APP_LABEL}.{model.__name__}'
             )
-            if branch_id is None:
-                model._meta.apps.register_model(APP_LABEL, through_model)
 
         # Point the source FK at this generation's class.  get_model() may run
         # several times (e.g. cache invalidation after a field save); a stale
@@ -2716,6 +2717,18 @@ class CustomObjectType(NetBoxModel):
             for (bucket_cot_id, branch_id), bucket in cls._through_model_cache.items()
             if branch_id is not None and bucket_cot_id == cot_id
         )
+
+    @staticmethod
+    def _is_polymorphic_through(through_model, field_instance):
+        """
+        Return whether the through model matches the expected polymorphic structure.
+
+        A field deleted and added again under its name, as polymorphic, has a through model of
+        the same name, and a worker that missed the delete can still have the old one registered.
+        """
+        return through_model._meta.db_table == field_instance.through_table_name and {
+            field.name for field in through_model._meta.concrete_fields
+        } == {'id', 'source', 'content_type_id', 'object_id'}
 
     def _register_context_through(self, branch_id, through_model):
         """Cache *through_model* under (self.pk, branch_id) and, for branch
