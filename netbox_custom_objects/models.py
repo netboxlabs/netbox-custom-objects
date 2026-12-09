@@ -850,6 +850,44 @@ def _apply_deferred_co_field(field_instance):
         _deferred_co_field_data.set(None)
 
 
+def _fill_multiobject_default(field_instance, schema_conn):
+    """Give every existing object of a new multi-object field the field's default.
+
+    A new scalar field's column is filled with its default by ADD COLUMN, as core
+    NetBox fills a new custom field's default into existing objects; this does the
+    same for a multi-object field's through table.  Objects that already have values
+    (e.g. replayed by a branch merge) are left alone, as are default IDs whose objects
+    don't exist.  Like ADD COLUMN, it records no changes.
+    """
+    default = field_instance.default
+    if not isinstance(default, list):
+        return
+    target_ids = [pk for pk in default if isinstance(pk, int) and not isinstance(pk, bool)]
+    if not target_ids:
+        return
+
+    cot = field_instance.custom_object_type
+    q = schema_conn.ops.quote_name
+    through = q(field_instance.through_table_name)
+    source = q(cot.get_database_table_name())
+    target = q(cot._fk_target_table(field_instance.related_object_type))
+    # A custom object table's key is always id; another target model's may not be.
+    target_model = field_instance.related_object_type.model_class()
+    target_pk = q(target_model._meta.pk.column if target_model is not None else 'id')
+    with schema_conn.cursor() as cursor:
+        cursor.execute(
+            f"""
+            INSERT INTO {through} (source_id, target_id)
+            SELECT s.id, t.{target_pk}
+            FROM {source} s CROSS JOIN {target} t
+            WHERE t.{target_pk} = ANY(%s)
+              AND NOT EXISTS (SELECT 1 FROM {through} x WHERE x.source_id = s.id)
+            ORDER BY s.id, t.{target_pk}
+            """,
+            [target_ids],
+        )
+
+
 # Field types whose FieldType.get_model_field() returns a dict of multiple backing
 # columns rather than a single Field (coordinates: latitude/longitude; url: the URL
 # itself plus an optional title). Used to reject type conversion to/from these types
@@ -5323,6 +5361,8 @@ class CustomObjectTypeField(CloningMixin, ExportTemplatesMixin, ChangeLoggedMode
                             else:
                                 schema_editor.add_field(model, title_field)
                         _apply_deferred_co_field(self)
+                        if self.type == CustomFieldTypeChoices.TYPE_MULTIOBJECT:
+                            _fill_multiobject_default(self, schema_conn)
                 else:
                     if self.type == CustomObjectFieldTypeChoices.TYPE_COORDINATES:
                         # Only a rename touches the schema; other attribute changes

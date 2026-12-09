@@ -2,6 +2,7 @@
 Tests for the CustomObjectTypeField model.
 """
 
+import json
 from unittest import mock
 
 from django.apps import apps as django_apps
@@ -1690,3 +1691,93 @@ class LazyForeignKeySaveResolutionTestCase(CustomObjectsTestCase, TestCase):
         )
         self.assertEqual(field.name, 'target_ref')
         self.assertEqual(field.type, 'object')
+
+
+class MultiObjectDefaultTestCase(CustomObjectsTestCase, TestCase):
+    """A new multi-object field's default is filled into existing objects once, however the field is added."""
+
+    def setUp(self):
+        super().setUp()
+        self.site_a = Site.objects.create(name='Default A', slug='default-a')
+        self.site_b = Site.objects.create(name='Default B', slug='default-b')
+        self.cot = self.create_simple_custom_object_type(name='mo_default', slug='mo-default')
+        model = self.cot.get_model()
+        self.first = model.objects.create(name='first')
+        self.second = model.objects.create(name='second')
+
+    def _add_field(self, default=None, **kwargs):
+        return self.create_custom_object_type_field(
+            self.cot,
+            name='sites',
+            type='multiobject',
+            related_object_type=self.get_site_object_type(),
+            default=[self.site_a.pk, self.site_b.pk] if default is None else default,
+            **kwargs,
+        )
+
+    def _sites(self, obj):
+        return set(self.cot.get_model(no_cache=True).objects.get(pk=obj.pk).sites.values_list('pk', flat=True))
+
+    def test_new_field_fills_existing_objects(self):
+        self._add_field()
+        self.assertEqual(self._sites(self.first), {self.site_a.pk, self.site_b.pk})
+        self.assertEqual(self._sites(self.second), {self.site_a.pk, self.site_b.pk})
+
+    def test_missing_default_ids_are_ignored(self):
+        self._add_field(default=[self.site_a.pk, 999_999])
+        self.assertEqual(self._sites(self.first), {self.site_a.pk})
+
+    def test_changing_the_default_leaves_existing_objects_alone(self):
+        field = self._add_field(default=[self.site_a.pk])
+        self.cot.get_model(no_cache=True).objects.get(pk=self.first.pk).sites.clear()
+        field = CustomObjectTypeField.objects.get(pk=field.pk)
+        field.default = [self.site_b.pk]
+        field.save()
+        self.assertEqual(self._sites(self.first), set())
+        self.assertEqual(self._sites(self.second), {self.site_a.pk})
+
+    def test_editing_the_field_in_the_form_leaves_cleared_values_alone(self):
+        from netbox_custom_objects.forms import CustomObjectTypeFieldForm
+
+        field = self._add_field()
+        self.cot.get_model(no_cache=True).objects.get(pk=self.first.pk).sites.clear()
+
+        field = CustomObjectTypeField.objects.get(pk=field.pk)
+        unbound = CustomObjectTypeFieldForm(instance=field)
+        data = {name: unbound[name].value() for name in unbound.fields}
+        data = {name: value for name, value in data.items() if value is not None}
+        data['default'] = json.dumps(field.default)
+        data['label'] = 'Renamed label'
+        form = CustomObjectTypeFieldForm(instance=field, data=data)
+        self.assertTrue(form.is_valid(), form.errors)
+        form.save()
+
+        self.assertEqual(CustomObjectTypeField.objects.get(pk=field.pk).label, 'Renamed label')
+        self.assertEqual(self._sites(self.first), set())
+
+    def test_custom_object_target(self):
+        target = self.create_simple_custom_object_type(name='mo_default_target', slug='mo-default-target')
+        peer = target.get_model().objects.create(name='peer')
+        self.create_custom_object_type_field(
+            self.cot, name='peers', type='multiobject', related_object_type=target.object_type, default=[peer.pk]
+        )
+        obj = self.cot.get_model(no_cache=True).objects.get(pk=self.first.pk)
+        self.assertEqual(list(obj.peers.values_list('pk', flat=True)), [peer.pk])
+
+    def test_schema_apply_fills_existing_objects(self):
+        from netbox_custom_objects.schema.executor import apply_document
+        from netbox_custom_objects.schema.exporter import export_cot
+
+        self.cot.refresh_from_db()
+        type_def = export_cot(self.cot)
+        type_def['fields'].append(
+            {
+                'id': self.cot.next_schema_id + 1,
+                'name': 'sites',
+                'type': 'multiobject',
+                'related_object_type': 'dcim/site',
+                'default': [self.site_a.pk],
+            }
+        )
+        apply_document({'schema_version': '1', 'types': [type_def]})
+        self.assertEqual(self._sites(self.first), {self.site_a.pk})

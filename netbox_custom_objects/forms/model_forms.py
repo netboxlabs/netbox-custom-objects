@@ -439,18 +439,6 @@ class CustomObjectTypeFieldForm(CustomFieldForm):
 
         return cleaned_data
 
-    def save(self, commit=True):
-        obj = super().save(commit=commit)
-        # For polymorphic multiobject fields, skip default value propagation
-        if not obj.is_polymorphic and obj.type == CustomFieldTypeChoices.TYPE_MULTIOBJECT and obj.default:
-            qs = obj.related_object_type.model_class().objects.filter(pk__in=obj.default)
-            model = obj.custom_object_type.get_model()
-            for model_object in model.objects.all():
-                model_field = getattr(model_object, obj.name)
-                if not model_field.exists():
-                    model_field.set(qs)
-        return obj
-
 
 class CustomObjectTypeConstraintForm(ChangelogMessageMixin, forms.ModelForm):
     custom_object_type = DynamicModelChoiceField(
