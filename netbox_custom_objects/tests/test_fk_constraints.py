@@ -79,6 +79,17 @@ class ObjectFieldFKConstraintTestCase(CustomObjectsTestCase, TestCase):
         with self.captureOnCommitCallbacks(execute=True):
             field.save()
         self.assertEqual(self._constraints('location_id'), [('dcim_site', 'c')])
+        with connection.cursor() as cursor:
+            cursor.execute(
+                """
+                SELECT c.condeferrable
+                FROM pg_constraint c
+                JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = ANY(c.conkey)
+                WHERE c.contype = 'f' AND c.conrelid = %s::regclass AND a.attname = 'location_id'
+                """,
+                [self.table],
+            )
+            self.assertEqual(cursor.fetchall(), [(False,)])
 
     def test_orphaned_values_dont_block_constraint(self):
         field = self._create_field()

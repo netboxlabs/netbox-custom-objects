@@ -62,35 +62,40 @@ def reapply_object_field_on_delete(apps, schema_editor):
     connection = schema_editor.connection
     quote = schema_editor.quote_name
 
-    fields = CustomObjectTypeField.objects.filter(
-        type='object',
-        is_polymorphic=False,
-        related_object_type__isnull=False,
-    ).select_related('related_object_type')
+    fields = (
+        CustomObjectTypeField.objects.filter(
+            type='object',
+            is_polymorphic=False,
+            related_object_type__isnull=False,
+        )
+        .using(connection.alias)
+        .select_related('related_object_type')
+    )
 
     for field in fields:
         table = f'custom_objects_{field.custom_object_type_id}'
         column = f'{field.name}_id'
         target = _target_table(field.related_object_type)
         on_delete_sql, on_delete_code = _ON_DELETE.get(field.on_delete_behavior, _ON_DELETE['set_null'])
-        if target is None:
-            print(f'Warning: skipping the FK constraint on {table}.{column}: its target model is not installed.')
-            continue
 
         try:
             # A savepoint per field, so one failure doesn't abort the migration.
             with transaction.atomic(using=connection.alias), connection.cursor() as cursor:
+                # Leftover field records whose table or column is gone have no constraint to fix.
                 cursor.execute(
                     """
-                    SELECT to_regclass(%s) IS NOT NULL AND to_regclass(%s) IS NOT NULL
-                       AND EXISTS (
-                           SELECT 1 FROM pg_attribute
-                           WHERE attrelid = to_regclass(%s) AND attname = %s AND NOT attisdropped
-                       )
+                    SELECT EXISTS (
+                        SELECT 1 FROM pg_attribute
+                        WHERE attrelid = to_regclass(%s) AND attname = %s AND NOT attisdropped
+                    )
                     """,
-                    [table, target, table, column],
+                    [table, column],
                 )
                 if not cursor.fetchone()[0]:
+                    continue
+                cursor.execute('SELECT to_regclass(%s) IS NOT NULL', [target])
+                if not cursor.fetchone()[0]:
+                    print(f'Warning: skipping the FK constraint on {table}.{column}: its target table does not exist.')
                     continue
 
                 cursor.execute(
