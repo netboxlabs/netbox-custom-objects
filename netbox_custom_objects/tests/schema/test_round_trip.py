@@ -44,7 +44,8 @@ class SchemaRoundTripTestCase(CustomObjectsTestCase, TestCase):
         choices = self.create_choice_set(name='Round trip choices')
         cot = self.create_custom_object_type(
             name='rt_source',
-            slug='rt-source',
+            # An underscore slug, which the model allows, and the copy below uses a hyphen.
+            slug='rt_source',
             version='1.2.0',
             verbose_name='Round trip source',
             verbose_name_plural='Round trip sources',
@@ -138,7 +139,7 @@ class SchemaRoundTripTestCase(CustomObjectsTestCase, TestCase):
         for field_def in type_def['fields']:
             if field_def.get('related_name'):
                 field_def['related_name'] += '_copy'
-            if field_def.get('related_object_type') == 'custom-objects/rt-source':
+            if field_def.get('related_object_type') == 'custom-objects/rt_source':
                 field_def['related_object_type'] = 'custom-objects/rt-copy'
         return type_def
 

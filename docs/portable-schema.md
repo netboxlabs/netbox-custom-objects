@@ -137,6 +137,10 @@ The pattern rejects:
 - `test__field` (double underscore)
 - `my-field` (hyphen)
 
+COT slugs follow the schema's `slug` pattern, `^[a-z0-9_-]+$`. It accepts every lowercase slug
+the `CustomObjectType.slug` field accepts, so `circuit`, `device-profile` and `country_products`
+are all valid. Uppercase slugs, which the model field also allows, don't pass schema validation.
+
 ---
 
 ## Schema Document Format

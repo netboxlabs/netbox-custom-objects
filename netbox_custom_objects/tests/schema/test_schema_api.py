@@ -213,6 +213,25 @@ class SchemaPreviewTestCase(_SchemaAPIBase):
         )
         self.assertEqual(resp.status_code, status.HTTP_400_BAD_REQUEST)
 
+    def test_preview_underscore_slug(self):
+        cot = self.create_custom_object_type(name='country_product', slug='country_products')
+        resp = self.client.post(
+            self.preview_url,
+            data={'schema_version': '1', 'types': [export_cot(cot)]},
+            format='json',
+        )
+        self.assertEqual(resp.status_code, status.HTTP_200_OK, resp.data)
+        self.assertFalse(resp.data['diffs'][0]['has_changes'])
+
+    def test_preview_uppercase_slug_returns_400(self):
+        resp = self.client.post(
+            self.preview_url,
+            data={'schema_version': '1', 'types': [{'name': 'upper', 'slug': 'Upper'}]},
+            format='json',
+        )
+        self.assertEqual(resp.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertEqual(resp.data['schema_errors'][0]['path'], ['types', '0', 'slug'])
+
     def test_preview_destructive_change_does_not_raise_error(self):
         """Preview reports has_destructive_changes=True but does NOT raise 409."""
         schema_id = self.field.schema_id
@@ -283,6 +302,15 @@ class SchemaApplyTestCase(_SchemaAPIBase):
         )
         self.assertEqual(resp.status_code, status.HTTP_200_OK)
         self.assertTrue(resp.data['applied'])
+
+    def test_apply_new_cot_with_underscore_slug(self):
+        schema_doc = {
+            'schema_version': '1',
+            'types': [{'name': 'country_product', 'slug': 'country_products'}],
+        }
+        resp = self.client.post(self.apply_url, data=self._apply_body(schema_doc), format='json')
+        self.assertEqual(resp.status_code, status.HTTP_200_OK, resp.data)
+        self.assertTrue(CustomObjectType.objects.filter(slug='country_products').exists())
 
     def test_apply_multi_column_type_change_returns_400(self):
         cot = self.create_custom_object_type(name='applyretype', slug='apply-retype')

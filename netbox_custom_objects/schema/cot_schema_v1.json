@@ -19,8 +19,8 @@
 
     "slug": {
       "type": "string",
-      "description": "URL-friendly identifier (lowercase alphanumeric and hyphens).",
-      "pattern": "^[a-z0-9]+(-[a-z0-9]+)*$"
+      "description": "URL-friendly identifier: lowercase alphanumeric characters, hyphens and underscores. This accepts every lowercase slug the CustomObjectType.slug model field accepts.",
+      "pattern": "^[a-z0-9_-]+$"
     },
 
     "related_object_type": {
