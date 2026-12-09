@@ -356,13 +356,13 @@ For `select` fields, pass the choice's value; for `multiselect` fields, a list o
 }
 ```
 
-`content_type_id`, or `_content_type` in the form `"<app_label>.<model>"`, may be used in place of `app_label` + `model`, and `id` may be used in place of `object_id`.
+Content types can be specified using `content_type_id`, `app_label` and `model`, or `_content_type` (`app_label.model`), in that order of precedence. Use `object_id` or `id` to identify the referenced object, with `object_id` taking precedence.
 
 The response includes the created object with its assigned ID and standard metadata. Values are read back in a richer form than they are written:
 
 - `select` values are returned as `{"value": ..., "label": ...}`, and `multiselect` values as a list of them.
 - `object` and `multiobject` values are returned as brief representations of the referenced objects.
-- Polymorphic values are returned as `{"_content_type": "<app_label>.<model>", "id": ..., "display": ...}`, and can be written back unchanged.
+- Polymorphic values are returned as `{"_content_type": "<app_label>.<model>", "id": ..., "display": ...}` and can be written back unchanged. The `display` value is ignored on write.
 
 ```json
 {

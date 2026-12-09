@@ -321,7 +321,9 @@ class PolymorphicFieldAPITestCase(CustomObjectsTestCase, TestCase):
         obj.poly_obj = self.site
         obj.save()
 
-        read = self.client.get(self._obj_detail_url(obj.pk), **self.header).data['poly_obj']
+        response = self.client.get(self._obj_detail_url(obj.pk), **self.header)
+        self.assertEqual(response.status_code, status.HTTP_200_OK, response.content)
+        read = response.data['poly_obj']
         obj.poly_obj = self.prefix
         obj.save()
         response = self.client.patch(
@@ -334,18 +336,25 @@ class PolymorphicFieldAPITestCase(CustomObjectsTestCase, TestCase):
         obj.refresh_from_db()
         self.assertEqual(obj.poly_obj, self.site)
 
-    def test_gfk_invalid_content_type_label_rejected(self):
+    def test_gfk_invalid_content_type_rejected(self):
         _grant_perm(self.user, 'add', self.model, 'co-add')
-        for label in ('dcim', 'dcim.nosuchmodel', 7):
-            with self.subTest(label=label):
+        refs = (
+            {'_content_type': 'dcim'},
+            {'_content_type': 'dcim.nosuchmodel'},
+            {'_content_type': 7},
+            {'_content_type': 'dc\x00im.site'},
+            {'app_label': 'dcim', 'model': 'si\x00te'},
+        )
+        for ref in refs:
+            with self.subTest(ref=ref):
                 response = self.client.post(
                     self._obj_list_url(),
-                    json.dumps({'name': 'bad-ct', 'poly_obj': {'_content_type': label, 'id': self.site.pk}}),
+                    json.dumps({'name': 'bad-ct', 'poly_obj': {**ref, 'id': self.site.pk}}),
                     content_type='application/json',
                     **self.header,
                 )
                 self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST, response.content)
-                self.assertIn('Invalid content type', str(response.data['poly_obj']))
+                self.assertEqual(response.data['poly_obj'], ['Invalid content type.'])
 
     def test_gfk_content_type_precedence(self):
         """content_type_id beats app_label + model, which beats _content_type."""
@@ -540,7 +549,9 @@ class PolymorphicFieldAPITestCase(CustomObjectsTestCase, TestCase):
         obj = self.model.objects.create(name='m2m-round-trip')
         obj.poly_multi.add(self.site, self.prefix)
 
-        read = self.client.get(self._obj_detail_url(obj.pk), **self.header).data['poly_multi']
+        response = self.client.get(self._obj_detail_url(obj.pk), **self.header)
+        self.assertEqual(response.status_code, status.HTTP_200_OK, response.content)
+        read = response.data['poly_multi']
         obj.poly_multi.clear()
         response = self.client.patch(
             self._obj_detail_url(obj.pk),
@@ -632,18 +643,20 @@ class PolymorphicFieldAPITestCase(CustomObjectsTestCase, TestCase):
         _grant_perm(self.user, 'add', self.model, 'co-add')
         ip_address = IPAddress.objects.create(address='192.0.2.1/24')
         disallowed_ct = ContentType.objects.get_for_model(IPAddress)
-        data = {
-            'name': 'gfk-disallowed-obj',
-            'poly_obj': {'content_type_id': disallowed_ct.pk, 'object_id': ip_address.pk},
-        }
-        response = self.client.post(
-            self._obj_list_url(),
-            json.dumps(data),
-            content_type='application/json',
-            **self.header,
-        )
-        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST, response.content)
-        self.assertIn(b'not allowed', response.content.lower())
+        for ref in ({'content_type_id': disallowed_ct.pk}, {'_content_type': 'ipam.ipaddress'}):
+            with self.subTest(ref=ref):
+                data = {
+                    'name': 'gfk-disallowed-obj',
+                    'poly_obj': {**ref, 'object_id': ip_address.pk},
+                }
+                response = self.client.post(
+                    self._obj_list_url(),
+                    json.dumps(data),
+                    content_type='application/json',
+                    **self.header,
+                )
+                self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST, response.content)
+                self.assertIn(b'not allowed', response.content.lower())
 
     def test_create_custom_object_with_disallowed_m2m_type_rejected(self):
         """POST with poly_multi containing a disallowed content type returns 400."""
@@ -651,21 +664,23 @@ class PolymorphicFieldAPITestCase(CustomObjectsTestCase, TestCase):
         ip_address = IPAddress.objects.create(address='192.0.2.2/24')
         disallowed_ct = ContentType.objects.get_for_model(IPAddress)
         site_ct = ContentType.objects.get_for_model(Site)
-        data = {
-            'name': 'm2m-disallowed-obj',
-            'poly_multi': [
-                {'content_type_id': site_ct.pk, 'object_id': self.site.pk},
-                {'content_type_id': disallowed_ct.pk, 'object_id': ip_address.pk},
-            ],
-        }
-        response = self.client.post(
-            self._obj_list_url(),
-            json.dumps(data),
-            content_type='application/json',
-            **self.header,
-        )
-        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST, response.content)
-        self.assertIn(b'not allowed', response.content.lower())
+        for ref in ({'content_type_id': disallowed_ct.pk}, {'_content_type': 'ipam.ipaddress'}):
+            with self.subTest(ref=ref):
+                data = {
+                    'name': 'm2m-disallowed-obj',
+                    'poly_multi': [
+                        {'content_type_id': site_ct.pk, 'object_id': self.site.pk},
+                        {**ref, 'object_id': ip_address.pk},
+                    ],
+                }
+                response = self.client.post(
+                    self._obj_list_url(),
+                    json.dumps(data),
+                    content_type='application/json',
+                    **self.header,
+                )
+                self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST, response.content)
+                self.assertIn(b'not allowed', response.content.lower())
 
     # --- DELETE ---
 

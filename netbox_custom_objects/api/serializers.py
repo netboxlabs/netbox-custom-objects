@@ -166,19 +166,13 @@ class ObjectReferenceSerializer(BaseModelSerializer):
 
 class PolymorphicObjectSerializerField(serializers.Field):
     """
-    Serializer field for polymorphic GenericForeignKey Object fields.
-    On read: returns a nested object representation with _content_type annotation.
-    On write: accepts {"content_type_id": X, "object_id": Y},
-              {"app_label": "...", "model": "...", "object_id": Y} or
-              {"_content_type": "<app_label>.<model>", "object_id": Y}, in that order
-              of precedence.  ``"id"`` is accepted as an alias for ``"object_id"``, so
-              the dict emitted by ``to_representation`` (``_content_type``, ``id`` and
-              ``display``) can be written back unchanged.  When both keys are present
-              ``"object_id"`` takes precedence; ``"id"`` is ignored.
-    For many=True (MultiObject polymorphic), wrap in a ListSerializer automatically.
+    Serialize polymorphic object references for read and write operations.
 
-    Pass ``allowed_content_type_ids`` (a set of ContentType PKs) to restrict which
-    object types may be submitted.  Unrecognised types are rejected with HTTP 400.
+    Content types are resolved in order of precedence: content_type_id,
+    app_label and model, or _content_type (app_label.model).
+    The object_id key takes precedence over id.
+
+    Use allowed_content_type_ids to restrict the permitted object types.
     """
 
     def __init__(self, allowed_content_type_ids=None, **kwargs):
@@ -199,24 +193,26 @@ class PolymorphicObjectSerializerField(serializers.Field):
         if not isinstance(data, dict):
             raise serializers.ValidationError(_('Expected a dict with object reference.'))
 
-        # Resolve ContentType through the content type cache, so a long multi-object list
-        # doesn't query it once per item.
+        # Avoid repeated content type queries by using Django's cache.
         try:
             if 'content_type_id' in data:
                 ct = ContentType.objects.get_for_id(data['content_type_id'])
-            elif 'app_label' in data and 'model' in data:
-                ct = ContentType.objects.get_by_natural_key(data['app_label'], data['model'])
-            elif '_content_type' in data:
-                # The "<app_label>.<model>" form to_representation() emits.
-                label = data['_content_type']
-                if not isinstance(label, str):
-                    raise serializers.ValidationError(_('Invalid content type.'))
-                app_label, model = label.split('.', 1)
-                ct = ContentType.objects.get_by_natural_key(app_label, model)
             else:
-                raise serializers.ValidationError(
-                    _('Must provide content_type_id, (app_label + model) or _content_type.')
-                )
+                if 'app_label' in data and 'model' in data:
+                    app_label, model = data['app_label'], data['model']
+                elif '_content_type' in data:
+                    label = data['_content_type']
+                    if not isinstance(label, str):
+                        raise serializers.ValidationError(_('Invalid content type.'))
+                    app_label, model = label.split('.', 1)
+                else:
+                    raise serializers.ValidationError(
+                        _('Specify content_type_id, both app_label and model, or _content_type.')
+                    )
+                # PostgreSQL rejects a NUL character with a DataError, so check before querying.
+                if not all(isinstance(v, str) and '\x00' not in v for v in (app_label, model)):
+                    raise serializers.ValidationError(_('Invalid content type.'))
+                ct = ContentType.objects.get_by_natural_key(app_label, model)
         except (ContentType.DoesNotExist, ValueError, TypeError):
             raise serializers.ValidationError(_('Invalid content type.')) from None
 
