@@ -314,6 +314,39 @@ class PolymorphicFieldAPITestCase(CustomObjectsTestCase, TestCase):
         self.assertEqual(poly_data['_content_type'], 'dcim.site')
         self.assertEqual(poly_data['id'], self.site.pk)
 
+    def test_gfk_read_value_writes_back_unchanged(self):
+        _grant_perm(self.user, 'view', self.model, 'co-view')
+        _grant_perm(self.user, 'change', self.model, 'co-change')
+        obj = self.model.objects.create(name='gfk-round-trip')
+        obj.poly_obj = self.site
+        obj.save()
+
+        read = self.client.get(self._obj_detail_url(obj.pk), **self.header).data['poly_obj']
+        obj.poly_obj = self.prefix
+        obj.save()
+        response = self.client.patch(
+            self._obj_detail_url(obj.pk),
+            json.dumps({'poly_obj': read}),
+            content_type='application/json',
+            **self.header,
+        )
+        self.assertEqual(response.status_code, status.HTTP_200_OK, response.content)
+        obj.refresh_from_db()
+        self.assertEqual(obj.poly_obj, self.site)
+
+    def test_gfk_invalid_content_type_label_rejected(self):
+        _grant_perm(self.user, 'add', self.model, 'co-add')
+        for label in ('dcim', 'dcim.nosuchmodel', 7):
+            with self.subTest(label=label):
+                response = self.client.post(
+                    self._obj_list_url(),
+                    json.dumps({'name': 'bad-ct', 'poly_obj': {'_content_type': label, 'id': self.site.pk}}),
+                    content_type='application/json',
+                    **self.header,
+                )
+                self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST, response.content)
+                self.assertIn('Invalid content type', str(response.data['poly_obj']))
+
     def test_update_custom_object_clears_gfk(self):
         """PATCH with poly_obj=null clears the GFK."""
         _grant_perm(self.user, 'change', self.model, 'co-change')
@@ -478,6 +511,24 @@ class PolymorphicFieldAPITestCase(CustomObjectsTestCase, TestCase):
         content_types = {item['_content_type'] for item in poly_list}
         self.assertIn('dcim.site', content_types)
         self.assertIn('ipam.prefix', content_types)
+
+    def test_m2m_read_value_writes_back_unchanged(self):
+        _grant_perm(self.user, 'view', self.model, 'co-view')
+        _grant_perm(self.user, 'change', self.model, 'co-change')
+        obj = self.model.objects.create(name='m2m-round-trip')
+        obj.poly_multi.add(self.site, self.prefix)
+
+        read = self.client.get(self._obj_detail_url(obj.pk), **self.header).data['poly_multi']
+        obj.poly_multi.clear()
+        response = self.client.patch(
+            self._obj_detail_url(obj.pk),
+            json.dumps({'poly_multi': read}),
+            content_type='application/json',
+            **self.header,
+        )
+        self.assertEqual(response.status_code, status.HTTP_200_OK, response.content)
+        obj.refresh_from_db()
+        self.assertEqual(set(obj.poly_multi.all()), {self.site, self.prefix})
 
     def test_patch_null_on_non_required_polymorphic_m2m_clears_values(self):
         """

@@ -168,11 +168,12 @@ class PolymorphicObjectSerializerField(serializers.Field):
     """
     Serializer field for polymorphic GenericForeignKey Object fields.
     On read: returns a nested object representation with _content_type annotation.
-    On write: accepts {"content_type_id": X, "object_id": Y} or
-              {"app_label": "...", "model": "...", "object_id": Y}.
-              ``"id"`` is accepted as an alias for ``"object_id"`` so that the
-              dict emitted by ``to_representation`` (which uses ``"id"``) can be
-              round-tripped directly as write input.  When both keys are present
+    On write: accepts {"content_type_id": X, "object_id": Y},
+              {"app_label": "...", "model": "...", "object_id": Y} or
+              {"_content_type": "<app_label>.<model>", "object_id": Y}, in that order
+              of precedence.  ``"id"`` is accepted as an alias for ``"object_id"``, so
+              the dict emitted by ``to_representation`` (``_content_type``, ``id`` and
+              ``display``) can be written back unchanged.  When both keys are present
               ``"object_id"`` takes precedence; ``"id"`` is ignored.
     For many=True (MultiObject polymorphic), wrap in a ListSerializer automatically.
 
@@ -204,9 +205,15 @@ class PolymorphicObjectSerializerField(serializers.Field):
                 ct = ContentType.objects.get(pk=data['content_type_id'])
             elif 'app_label' in data and 'model' in data:
                 ct = ContentType.objects.get(app_label=data['app_label'], model=data['model'])
+            elif '_content_type' in data:
+                # The "<app_label>.<model>" form to_representation() emits.
+                app_label, model = data['_content_type'].split('.', 1)
+                ct = ContentType.objects.get(app_label=app_label, model=model)
             else:
-                raise serializers.ValidationError(_('Must provide content_type_id or (app_label + model).'))
-        except (ContentType.DoesNotExist, ValueError, TypeError):
+                raise serializers.ValidationError(
+                    _('Must provide content_type_id, (app_label + model) or _content_type.')
+                )
+        except (ContentType.DoesNotExist, ValueError, TypeError, AttributeError):
             raise serializers.ValidationError(_('Invalid content type.')) from None
 
         if self.allowed_content_type_ids is not None and ct.id not in self.allowed_content_type_ids:
