@@ -347,6 +347,28 @@ class PolymorphicFieldAPITestCase(CustomObjectsTestCase, TestCase):
                 self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST, response.content)
                 self.assertIn('Invalid content type', str(response.data['poly_obj']))
 
+    def test_gfk_content_type_precedence(self):
+        """content_type_id beats app_label + model, which beats _content_type."""
+        _grant_perm(self.user, 'add', self.model, 'co-add')
+        site_ct = ContentType.objects.get_for_model(Site)
+        cases = (
+            ({'content_type_id': site_ct.pk, 'app_label': 'ipam', 'model': 'prefix'}, self.site),
+            ({'app_label': 'dcim', 'model': 'site', '_content_type': 'ipam.prefix'}, self.site),
+            ({'_content_type': 'ipam.prefix'}, self.prefix),
+        )
+        for i, (content_type, expected) in enumerate(cases):
+            with self.subTest(content_type=content_type):
+                # Picking the wrong type either finds no object or links the wrong one.
+                value = {**content_type, 'object_id': expected.pk}
+                response = self.client.post(
+                    self._obj_list_url(),
+                    json.dumps({'name': f'precedence-{i}', 'poly_obj': value}),
+                    content_type='application/json',
+                    **self.header,
+                )
+                self.assertEqual(response.status_code, status.HTTP_201_CREATED, response.content)
+                self.assertEqual(self.model.objects.get(pk=response.data['id']).poly_obj, expected)
+
     def test_update_custom_object_clears_gfk(self):
         """PATCH with poly_obj=null clears the GFK."""
         _grant_perm(self.user, 'change', self.model, 'co-change')

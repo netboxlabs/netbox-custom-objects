@@ -199,21 +199,25 @@ class PolymorphicObjectSerializerField(serializers.Field):
         if not isinstance(data, dict):
             raise serializers.ValidationError(_('Expected a dict with object reference.'))
 
-        # Resolve ContentType
+        # Resolve ContentType through the content type cache, so a long multi-object list
+        # doesn't query it once per item.
         try:
             if 'content_type_id' in data:
-                ct = ContentType.objects.get(pk=data['content_type_id'])
+                ct = ContentType.objects.get_for_id(data['content_type_id'])
             elif 'app_label' in data and 'model' in data:
-                ct = ContentType.objects.get(app_label=data['app_label'], model=data['model'])
+                ct = ContentType.objects.get_by_natural_key(data['app_label'], data['model'])
             elif '_content_type' in data:
                 # The "<app_label>.<model>" form to_representation() emits.
-                app_label, model = data['_content_type'].split('.', 1)
-                ct = ContentType.objects.get(app_label=app_label, model=model)
+                label = data['_content_type']
+                if not isinstance(label, str):
+                    raise serializers.ValidationError(_('Invalid content type.'))
+                app_label, model = label.split('.', 1)
+                ct = ContentType.objects.get_by_natural_key(app_label, model)
             else:
                 raise serializers.ValidationError(
                     _('Must provide content_type_id, (app_label + model) or _content_type.')
                 )
-        except (ContentType.DoesNotExist, ValueError, TypeError, AttributeError):
+        except (ContentType.DoesNotExist, ValueError, TypeError):
             raise serializers.ValidationError(_('Invalid content type.')) from None
 
         if self.allowed_content_type_ids is not None and ct.id not in self.allowed_content_type_ids:
