@@ -72,6 +72,14 @@ class ObjectFieldFKConstraintTestCase(CustomObjectsTestCase, TestCase):
             field.save()
         self.assertEqual(self._constraints(), [('tenancy_tenant', 'c')])
 
+    def test_rename_keeps_on_delete_action(self):
+        field = self._create_field(ObjectFieldOnDeleteChoices.CASCADE)
+        field = CustomObjectTypeField.objects.get(pk=field.pk)
+        field.name = 'location'
+        with self.captureOnCommitCallbacks(execute=True):
+            field.save()
+        self.assertEqual(self._constraints('location_id'), [('dcim_site', 'c')])
+
     def test_orphaned_values_dont_block_constraint(self):
         field = self._create_field()
         site = Site.objects.create(name='Gone', slug='gone')

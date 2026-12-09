@@ -5394,7 +5394,13 @@ class CustomObjectTypeField(CloningMixin, ExportTemplatesMixin, ChangeLoggedMode
                         self._original_type == CustomFieldTypeChoices.TYPE_OBJECT
                         and self.on_delete_behavior != self._original_on_delete_behavior
                     )
-                    should_ensure_fk = type_changed_to_object or related_object_changed or on_delete_changed
+                    # Renaming the column recreates its FK with Django's default (deferrable, NO ACTION).
+                    name_changed = (
+                        self._original_type == CustomFieldTypeChoices.TYPE_OBJECT and self.name != self._original_name
+                    )
+                    should_ensure_fk = (
+                        type_changed_to_object or related_object_changed or on_delete_changed or name_changed
+                    )
 
             self.custom_object_type.clear_model_cache(self.custom_object_type.id)
 
