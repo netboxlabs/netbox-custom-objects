@@ -871,15 +871,18 @@ def _fill_multiobject_default(field_instance, schema_conn):
     through = q(field_instance.through_table_name)
     source = q(cot.get_database_table_name())
     target = q(cot._fk_target_table(field_instance.related_object_type))
+    # A custom object table's key is always id; another target model's may not be.
+    target_model = field_instance.related_object_type.model_class()
+    target_pk = q(target_model._meta.pk.column if target_model is not None else 'id')
     with schema_conn.cursor() as cursor:
         cursor.execute(
             f"""
             INSERT INTO {through} (source_id, target_id)
-            SELECT s.id, t.id
+            SELECT s.id, t.{target_pk}
             FROM {source} s CROSS JOIN {target} t
-            WHERE t.id = ANY(%s)
+            WHERE t.{target_pk} = ANY(%s)
               AND NOT EXISTS (SELECT 1 FROM {through} x WHERE x.source_id = s.id)
-            ORDER BY s.id, t.id
+            ORDER BY s.id, t.{target_pk}
             """,
             [target_ids],
         )
