@@ -3408,7 +3408,13 @@ class CustomObjectType(NetBoxModel):
 
         schema_conn = connections[using] if using else _get_schema_connection()
         q = schema_conn.ops.quote_name
-        with transaction.atomic(using=schema_conn.alias), schema_conn.cursor() as cursor:
+        # Pending deferred FK checks would block the ALTER TABLE.  In production this
+        # runs after commit with none pending, but it can also run mid-transaction.
+        with (
+            deferred_constraints_flushed(schema_conn),
+            transaction.atomic(using=schema_conn.alias),
+            schema_conn.cursor() as cursor,
+        ):
             # Lock before reading the constraints so concurrent hooks for this table serialise.
             self._lock_database_table(schema_conn)
             # Match by column, not constraint name: RENAME COLUMN keeps the old name.
