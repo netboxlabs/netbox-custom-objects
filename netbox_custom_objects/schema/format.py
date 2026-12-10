@@ -11,6 +11,8 @@ Format version history
 "1"  Initial version (introduced alongside schema_id / deprecated field support).
 """
 
+from decimal import Decimal
+
 from django.core.exceptions import ValidationError
 
 from dcim.fields import MACAddressField
@@ -196,6 +198,27 @@ def normalize_field_attr(attr, schema_type, value):
         except ValidationError:
             return value  # rejected when the field is validated
     return value
+
+
+def bound_from_document(value):
+    """A validation bound from a document (a JSON or YAML number) as the field stores it, a Decimal."""
+    if isinstance(value, bool):
+        return value  # rejected when the document is validated
+    if isinstance(value, float):
+        # str() gives the shortest repr, so 0.1 stays 0.1 rather than its binary expansion.
+        return Decimal(str(value))
+    if isinstance(value, int):
+        return Decimal(value)
+    return value
+
+
+def bound_to_document(value):
+    """A stored validation bound as a document number: 400 rather than 400.0000, and 0.5 rather than "0.5000"."""
+    if not isinstance(value, Decimal):
+        return value  # None, or a value not yet saved and read back
+    if value == value.to_integral_value():
+        return int(value)
+    return float(value)
 
 
 # ── Constraint attributes ─────────────────────────────────────────────────────

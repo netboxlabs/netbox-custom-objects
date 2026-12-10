@@ -3,6 +3,7 @@ Tests for the CustomObjectTypeField model.
 """
 
 import json
+from decimal import Decimal
 from unittest import mock
 
 from django.apps import apps as django_apps
@@ -19,7 +20,7 @@ from extras.models import CustomFieldChoiceSet, ScriptModule
 from netbox_custom_objects import models as models_module
 from netbox_custom_objects.api.serializers import get_serializer_class
 from netbox_custom_objects.constants import APP_LABEL
-from netbox_custom_objects.field_types import PolymorphicObjectReverseDescriptor
+from netbox_custom_objects.field_types import FIELD_TYPE_CLASS, PolymorphicObjectReverseDescriptor
 from netbox_custom_objects.models import (
     CustomObjectType,
     CustomObjectTypeField,
@@ -1781,3 +1782,76 @@ class MultiObjectDefaultTestCase(CustomObjectsTestCase, TestCase):
         )
         apply_document({'schema_version': '1', 'types': [type_def]})
         self.assertEqual(self._sites(self.first), {self.site_a.pk})
+
+
+class ValidationBoundsTestCase(CustomObjectsTestCase, TestCase):
+    """Minimum and maximum values: fractional for decimals, whole numbers for integers."""
+
+    @classmethod
+    def setUpTestData(cls):
+        super().setUpTestData()
+        cls.cot = cls.create_custom_object_type(name='bounds', slug='bounds')
+
+    def test_decimal_field_keeps_fractional_bounds(self):
+        field = self.create_custom_object_type_field(
+            self.cot,
+            name='ratio',
+            type='decimal',
+            validation_minimum=Decimal('0.5'),
+            validation_maximum=Decimal('99.99'),
+        )
+        field.refresh_from_db()
+        self.assertEqual(field.validation_minimum, Decimal('0.5'))
+        self.assertEqual(field.validation_maximum, Decimal('99.99'))
+
+        model = self.cot.get_model()
+        model(ratio=Decimal('0.5')).full_clean()
+        for value in (Decimal('0.1'), Decimal('100')):
+            with self.subTest(value=value), self.assertRaises(ValidationError):
+                model(ratio=value).full_clean()
+        with self.assertRaisesMessage(ValidationError, 'Value must be at least 0.5'):
+            field.validate(Decimal('0.1'))
+
+    def test_bound_with_too_many_decimal_places_rejected(self):
+        field = CustomObjectTypeField(
+            custom_object_type=self.cot, name='ratio', type='decimal', validation_minimum=Decimal('0.12345')
+        )
+        with self.assertRaises(ValidationError) as cm:
+            field.full_clean()
+        self.assertIn('validation_minimum', cm.exception.message_dict)
+
+    def test_integer_field_rejects_fractional_bounds(self):
+        for kwargs in (
+            {'type': 'integer'},
+            {'type': 'array', 'array_element_type': 'integer'},
+        ):
+            for attr in ('validation_minimum', 'validation_maximum'):
+                with self.subTest(**kwargs, attr=attr):
+                    field = CustomObjectTypeField(custom_object_type=self.cot, name='count', **kwargs)
+                    setattr(field, attr, Decimal('6.25'))
+                    with self.assertRaises(ValidationError) as cm:
+                        field.full_clean()
+                    self.assertEqual(cm.exception.message_dict[attr], ['Must be a whole number for integer values.'])
+
+    def test_decimal_array_accepts_fractional_bounds(self):
+        field = CustomObjectTypeField(
+            custom_object_type=self.cot,
+            name='ratios',
+            type='array',
+            array_element_type='decimal',
+            validation_minimum=Decimal('0.5'),
+        )
+        field.full_clean()
+
+    def test_integer_field_limits_are_ints(self):
+        field = self.create_custom_object_type_field(
+            self.cot, name='count', type='integer', validation_minimum=1, validation_maximum=10
+        )
+        field.refresh_from_db()
+        field_type = FIELD_TYPE_CLASS['integer']()
+        for limits in (field_type.get_form_field(field), field_type.get_serializer_field(field)):
+            with self.subTest(limits=type(limits).__name__):
+                self.assertEqual((limits.min_value, limits.max_value), (1, 10))
+                self.assertIs(type(limits.min_value), int)
+        with self.assertRaisesMessage(ValidationError, 'Value must be at least 1'):
+            field.validate(0)

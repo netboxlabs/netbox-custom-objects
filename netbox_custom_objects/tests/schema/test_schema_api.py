@@ -13,6 +13,7 @@ Covers:
 - YAML request/response support
 """
 
+from decimal import Decimal
 from unittest import mock
 
 import yaml
@@ -505,6 +506,61 @@ class SchemaApplyTestCase(_SchemaAPIBase):
 # ---------------------------------------------------------------------------
 # YAML request/response support
 # ---------------------------------------------------------------------------
+
+
+class SchemaValidationBoundsTestCase(_SchemaAPIBase):
+    """Fractional minimum and maximum values survive apply, and preview then reports no change."""
+
+    def setUp(self):
+        super().setUp()
+        self._grant_apply_permissions()
+
+    def _doc(self, **field):
+        field = {'id': 1, 'name': 'ratio', 'type': 'decimal', **field}
+        return {'schema_version': '1', 'types': [{'name': 'bounds', 'slug': 'bounds', 'fields': [field]}]}
+
+    def test_apply_then_preview_has_no_changes(self):
+        doc = self._doc(validation_minimum=0.1, validation_maximum=400)
+        resp = self.client.post(self.apply_url, data=self._apply_body(doc), format='json')
+        self.assertEqual(resp.status_code, status.HTTP_200_OK, resp.data)
+        field = CustomObjectTypeField.objects.get(custom_object_type__slug='bounds', name='ratio')
+        self.assertEqual((field.validation_minimum, field.validation_maximum), (Decimal('0.1'), Decimal('400')))
+
+        resp = self.client.post(self.preview_url, data=doc, format='json')
+        self.assertEqual(resp.status_code, status.HTTP_200_OK, resp.data)
+        self.assertFalse(resp.data['diffs'][0]['has_changes'])
+
+    def test_export_writes_bounds_as_numbers(self):
+        doc = self._doc(validation_minimum=0.5, validation_maximum=400)
+        self.client.post(self.apply_url, data=self._apply_body(doc), format='json')
+        exported = export_cot(CustomObjectType.objects.get(slug='bounds'))['fields'][0]
+        self.assertEqual((exported['validation_minimum'], exported['validation_maximum']), (0.5, 400))
+        self.assertIs(type(exported['validation_minimum']), float)
+        self.assertIs(type(exported['validation_maximum']), int)
+        self.assertIn('validation_minimum: 0.5\n', yaml.safe_dump(exported))
+
+    def test_apply_too_many_decimal_places_returns_400(self):
+        resp = self.client.post(
+            self.apply_url, data=self._apply_body(self._doc(validation_minimum=0.12345)), format='json'
+        )
+        self.assertEqual(resp.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertFalse(CustomObjectType.objects.filter(slug='bounds').exists())
+
+    def test_apply_fractional_bound_on_integer_array_returns_400(self):
+        doc = self._doc(type='array', array_element_type='integer', validation_minimum=0.5)
+        resp = self.client.post(self.apply_url, data=self._apply_body(doc), format='json')
+        self.assertEqual(resp.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn('whole number', resp.data['detail'])
+
+    def test_field_api_accepts_fractional_bound(self):
+        cot = self.create_custom_object_type(name='bounds', slug='bounds')
+        resp = self.client.post(
+            reverse('plugins-api:netbox_custom_objects-api:customobjecttypefield-list'),
+            data={'custom_object_type': cot.pk, 'name': 'ratio', 'type': 'decimal', 'validation_minimum': 6.25},
+            format='json',
+        )
+        self.assertEqual(resp.status_code, status.HTTP_201_CREATED, resp.data)
+        self.assertEqual(resp.data['validation_minimum'], 6.25)
 
 
 class SchemaYAMLFormatTestCase(_SchemaAPIBase):

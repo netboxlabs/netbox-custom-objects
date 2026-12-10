@@ -1,3 +1,4 @@
+import decimal
 import re
 import threading
 import warnings
@@ -555,6 +556,13 @@ def predicate_field_ref(value):
     if isinstance(value, dict) and value.keys() == {'field'}:
         return value['field']
     return None
+
+
+def format_bound(value):
+    """A validation bound as people write it: 0.5 rather than 0.5000, and 5 rather than 5.0000."""
+    if isinstance(value, decimal.Decimal):
+        return f'{value.normalize():f}'
+    return str(value)
 
 
 def extract_cot_id_from_model_name(model_name: str) -> str | None:

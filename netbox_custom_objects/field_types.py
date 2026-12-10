@@ -546,6 +546,11 @@ class LongTextFieldType(FieldType):
         return render_markdown(value)
 
 
+def int_bound(value):
+    """An integer field's validation bound, stored as a decimal, as an int."""
+    return None if value is None else int(value)
+
+
 class IntegerFieldType(FieldType):
     graphql_annotation = int
 
@@ -555,9 +560,9 @@ class IntegerFieldType(FieldType):
         field_kwargs.update({'default': field.default, 'unique': field.unique})
         validators = []
         if field.validation_minimum is not None:
-            validators.append(MinValueValidator(field.validation_minimum))
+            validators.append(MinValueValidator(int_bound(field.validation_minimum)))
         if field.validation_maximum is not None:
-            validators.append(MaxValueValidator(field.validation_maximum))
+            validators.append(MaxValueValidator(int_bound(field.validation_maximum)))
         if validators:
             field_kwargs['validators'] = validators
         return models.BigIntegerField(null=True, blank=not field.required, **field_kwargs)
@@ -566,8 +571,8 @@ class IntegerFieldType(FieldType):
         return drf_serializers.IntegerField(
             required=field.required,
             allow_null=not field.required,
-            min_value=field.validation_minimum,
-            max_value=field.validation_maximum,
+            min_value=int_bound(field.validation_minimum),
+            max_value=int_bound(field.validation_maximum),
         )
 
     def get_filterform_field(self, field, **kwargs):
@@ -580,8 +585,8 @@ class IntegerFieldType(FieldType):
         return forms.IntegerField(
             required=field.required,
             initial=field.default,
-            min_value=field.validation_minimum,
-            max_value=field.validation_maximum,
+            min_value=int_bound(field.validation_minimum),
+            max_value=int_bound(field.validation_maximum),
         )
 
 
@@ -3203,10 +3208,11 @@ class ArrayFieldType(FieldType):
         element_type = field.array_element_type
         validators = []
         if field_validators and element_type in (ArrayElementTypeChoices.INTEGER, ArrayElementTypeChoices.DECIMAL):
+            to_bound = int_bound if element_type == ArrayElementTypeChoices.INTEGER else (lambda bound: bound)
             if field.validation_minimum is not None:
-                validators.append(MinValueValidator(field.validation_minimum))
+                validators.append(MinValueValidator(to_bound(field.validation_minimum)))
             if field.validation_maximum is not None:
-                validators.append(MaxValueValidator(field.validation_maximum))
+                validators.append(MaxValueValidator(to_bound(field.validation_maximum)))
         elif field_validators and element_type == ArrayElementTypeChoices.TEXT and field.validation_regex:
             validators.append(RegexValidator(field.validation_regex))
         if element_type == ArrayElementTypeChoices.INTEGER:
@@ -3252,7 +3258,9 @@ class ArrayFieldType(FieldType):
     def _element_serializer_field(field):
         element_type = field.array_element_type
         if element_type == ArrayElementTypeChoices.INTEGER:
-            return drf_serializers.IntegerField(min_value=field.validation_minimum, max_value=field.validation_maximum)
+            return drf_serializers.IntegerField(
+                min_value=int_bound(field.validation_minimum), max_value=int_bound(field.validation_maximum)
+            )
         if element_type == ArrayElementTypeChoices.DECIMAL:
             return drf_serializers.DecimalField(
                 max_digits=8,

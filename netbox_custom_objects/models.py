@@ -102,6 +102,7 @@ from netbox_custom_objects.utilities import (
     _suppress_clear_cache,
     _through_source,
     extract_cot_id_from_model_name,
+    format_bound,
     generate_model,
     is_branching_enabled,
     predicate_field_ref,
@@ -4060,13 +4061,19 @@ class CustomObjectTypeField(CloningMixin, ExportTemplatesMixin, ChangeLoggedMode
         verbose_name=_('display weight'),
         help_text=_('Fields with higher weights appear lower in a form.'),
     )
-    validation_minimum = models.BigIntegerField(
+    validation_minimum = models.DecimalField(
+        # Wide enough for any whole-number bound an integer field's bigint column can hold.
+        max_digits=23,
+        decimal_places=4,
         blank=True,
         null=True,
         verbose_name=_('minimum value'),
         help_text=_('Minimum allowed value (for numeric fields)'),
     )
-    validation_maximum = models.BigIntegerField(
+    validation_maximum = models.DecimalField(
+        # Wide enough for any whole-number bound an integer field's bigint column can hold.
+        max_digits=23,
+        decimal_places=4,
         blank=True,
         null=True,
         verbose_name=_('maximum value'),
@@ -4560,6 +4567,15 @@ class CustomObjectTypeField(CloningMixin, ExportTemplatesMixin, ChangeLoggedMode
                 raise ValidationError({'validation_minimum': _('A minimum value may be set only for numeric fields')})
             if self.validation_maximum:
                 raise ValidationError({'validation_maximum': _('A maximum value may be set only for numeric fields')})
+
+        # An integer field holds whole numbers, so its bounds must be whole numbers too.
+        if self.type == CustomFieldTypeChoices.TYPE_INTEGER or (
+            is_array and self.array_element_type == ArrayElementTypeChoices.INTEGER
+        ):
+            for attr in ('validation_minimum', 'validation_maximum'):
+                bound = getattr(self, attr)
+                if bound is not None and bound != int(bound):
+                    raise ValidationError({attr: _('Must be a whole number for integer values.')})
 
         # Regex validation can be set only for text fields
         regex_types = (
@@ -5105,9 +5121,13 @@ class CustomObjectTypeField(CloningMixin, ExportTemplatesMixin, ChangeLoggedMode
                 if type(value) is not int:
                     raise ValidationError(_('Value must be an integer.'))
                 if self.validation_minimum is not None and value < self.validation_minimum:
-                    raise ValidationError(_('Value must be at least {minimum}').format(minimum=self.validation_minimum))
+                    raise ValidationError(
+                        _('Value must be at least {minimum}').format(minimum=format_bound(self.validation_minimum))
+                    )
                 if self.validation_maximum is not None and value > self.validation_maximum:
-                    raise ValidationError(_('Value must not exceed {maximum}').format(maximum=self.validation_maximum))
+                    raise ValidationError(
+                        _('Value must not exceed {maximum}').format(maximum=format_bound(self.validation_maximum))
+                    )
 
             # Validate decimal
             elif self.type == CustomFieldTypeChoices.TYPE_DECIMAL:
@@ -5116,9 +5136,13 @@ class CustomObjectTypeField(CloningMixin, ExportTemplatesMixin, ChangeLoggedMode
                 except decimal.InvalidOperation:
                     raise ValidationError(_('Value must be a decimal.'))
                 if self.validation_minimum is not None and value < self.validation_minimum:
-                    raise ValidationError(_('Value must be at least {minimum}').format(minimum=self.validation_minimum))
+                    raise ValidationError(
+                        _('Value must be at least {minimum}').format(minimum=format_bound(self.validation_minimum))
+                    )
                 if self.validation_maximum is not None and value > self.validation_maximum:
-                    raise ValidationError(_('Value must not exceed {maximum}').format(maximum=self.validation_maximum))
+                    raise ValidationError(
+                        _('Value must not exceed {maximum}').format(maximum=format_bound(self.validation_maximum))
+                    )
 
             # Validate boolean
             elif self.type == CustomFieldTypeChoices.TYPE_BOOLEAN and value not in [

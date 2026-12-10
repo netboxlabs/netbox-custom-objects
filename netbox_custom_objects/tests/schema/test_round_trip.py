@@ -72,8 +72,7 @@ class SchemaRoundTripTestCase(CustomObjectsTestCase, TestCase):
         )
         add('notes', 'longtext', ui_visible='if-set', ui_editable='no', default='n/a')
         count = add('count', 'integer', validation_minimum=0, validation_maximum=100, default=5)
-        # Whole-number bounds: fractional decimal bounds don't survive apply yet.
-        add('ratio', 'decimal', validation_minimum=0, validation_maximum=10)
+        add('ratio', 'decimal', validation_minimum=0.1, validation_maximum=99.99)
         active = add('active', 'boolean', default=True)
         add('born', 'date', deprecated=True, deprecated_since='1.1.0', scheduled_removal='2.0.0')
         add('seen', 'datetime', filter_logic='disabled')

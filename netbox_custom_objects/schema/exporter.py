@@ -31,6 +31,7 @@ from netbox_custom_objects.schema.format import (
     FIELD_DEFAULTS,
     FIELD_TYPE_ATTRS,
     SCHEMA_FORMAT_VERSION,
+    bound_to_document,
     field_attr_default,
 )
 
@@ -141,10 +142,12 @@ def _export_field(field) -> dict:
             value = field.on_delete_behavior or FIELD_DEFAULTS['on_delete_behavior']
             if value != FIELD_DEFAULTS['on_delete_behavior']:
                 result[attr] = value
+        elif attr in ('validation_minimum', 'validation_maximum'):
+            value = bound_to_document(getattr(field, attr))
+            if value is not None:
+                result[attr] = value
         elif attr in (
             'validation_regex',
-            'validation_minimum',
-            'validation_maximum',
             'array_element_type',
             'array_tuple_size',
             'array_min_length',
