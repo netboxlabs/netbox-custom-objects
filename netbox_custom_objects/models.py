@@ -4624,24 +4624,25 @@ class CustomObjectTypeField(CloningMixin, ExportTemplatesMixin, ChangeLoggedMode
             # here would either probe main's table from a branch context or
             # fail outright if the table only exists in the branch schema.
             probe_conn = _get_schema_connection()
-            try:
-                with (
-                    deferred_constraints_flushed(probe_conn),
-                    transaction.atomic(using=probe_conn.alias),
-                    probe_conn.schema_editor() as test_schema_editor,
-                ):
-                    test_schema_editor.alter_field(model, old_field, model_field)
-                    # If we get here, the constraint was applied successfully
-                    # Now raise a custom exception to rollback the test transaction
-                    raise UniquenessConstraintTestError()
-            except UniquenessConstraintTestError:
-                # The constraint can be applied, validation passes
-                pass
-            except IntegrityError:
-                # The constraint cannot be applied due to existing non-unique values
-                raise ValidationError(
-                    {'unique': _("Custom objects with non-unique values already exist so this action isn't permitted")}
-                )
+            with deferred_constraints_flushed(probe_conn):
+                try:
+                    with transaction.atomic(using=probe_conn.alias), probe_conn.schema_editor() as test_schema_editor:
+                        test_schema_editor.alter_field(model, old_field, model_field)
+                        # If we get here, the constraint was applied successfully
+                        # Now raise a custom exception to rollback the test transaction
+                        raise UniquenessConstraintTestError()
+                except UniquenessConstraintTestError:
+                    # The constraint can be applied, validation passes
+                    pass
+                except IntegrityError:
+                    # The constraint cannot be applied due to existing non-unique values
+                    raise ValidationError(
+                        {
+                            'unique': _(
+                                "Custom objects with non-unique values already exist so this action isn't permitted"
+                            )
+                        }
+                    )
 
         # Toggling a field from optional to required can strand existing rows that
         # left it blank: blank=False is checked by full_clean() against every field
@@ -5324,8 +5325,9 @@ class CustomObjectTypeField(CloningMixin, ExportTemplatesMixin, ChangeLoggedMode
         # data rewritten but the field record un-persisted (or vice versa).
         with transaction.atomic(using=schema_conn.alias):
             with schema_conn.schema_editor() as schema_editor:
-                # Pending deferred FK checks would block the ALTER TABLE below.
-                flush_deferred_constraints(schema_editor)
+                # Pending deferred FK checks would block the ALTER TABLE below.  An
+                # edit that changes nothing in the database (e.g. a label) skips them.
+                flush_deferred_constraints(schema_editor, before_first_statement=not self._state.adding)
                 if self._state.adding:
                     if self.type == CustomObjectFieldTypeChoices.TYPE_COORDINATES:
                         # Coordinates expand into two concrete columns (latitude/longitude).
@@ -6191,23 +6193,20 @@ class CustomObjectTypeConstraint(ChangeLoggedModel):
             raise ValidationError(_('A field this constraint uses no longer exists.'))
         # Route through the branch's connection so the probe runs in the active schema.
         probe_conn = _get_schema_connection()
-        try:
-            with (
-                deferred_constraints_flushed(probe_conn),
-                transaction.atomic(using=probe_conn.alias),
-                probe_conn.schema_editor() as schema_editor,
-            ):
-                _drop_db_constraint(schema_editor, model, constraint.name)
-                schema_editor.add_constraint(model, constraint)
-                raise UniquenessConstraintTestError()
-        except UniquenessConstraintTestError:
-            pass
-        except IntegrityError:
-            if self.type == ConstraintTypeChoices.CHECK:
-                message = _('Existing {model} objects already break this rule.')
-            else:
-                message = _('Existing {model} objects already have duplicate values for these fields.')
-            raise ValidationError(message.format(model=self.custom_object_type.get_verbose_name()))
+        with deferred_constraints_flushed(probe_conn):
+            try:
+                with transaction.atomic(using=probe_conn.alias), probe_conn.schema_editor() as schema_editor:
+                    _drop_db_constraint(schema_editor, model, constraint.name)
+                    schema_editor.add_constraint(model, constraint)
+                    raise UniquenessConstraintTestError()
+            except UniquenessConstraintTestError:
+                pass
+            except IntegrityError:
+                if self.type == ConstraintTypeChoices.CHECK:
+                    message = _('Existing {model} objects already break this rule.')
+                else:
+                    message = _('Existing {model} objects already have duplicate values for these fields.')
+                raise ValidationError(message.format(model=self.custom_object_type.get_verbose_name()))
 
     def _definition_changed(self):
         # Compared against the stored row rather than a from_db() snapshot so that

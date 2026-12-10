@@ -40,7 +40,7 @@ def is_branching_enabled():
 _DEFER_CONSTRAINTS_SQL = 'SET CONSTRAINTS ALL DEFERRED'
 
 
-def flush_deferred_constraints(schema_editor):
+def flush_deferred_constraints(schema_editor, before_first_statement=False):
     """
     Run pending deferred constraint checks before DDL, and defer them again afterwards.
 
@@ -50,7 +50,25 @@ def flush_deferred_constraints(schema_editor):
     inserting rows ahead of the objects they reference.  Constraints go back to
     deferred once *schema_editor* has run its deferred SQL, as Django's own
     ``check_constraints()`` does.
+
+    ``SET CONSTRAINTS ALL DEFERRED`` restores the default only because every deferrable
+    constraint in NetBox and this plugin (Django's FKs, the through tables' target FKs)
+    is ``INITIALLY DEFERRED``.  One declared ``DEFERRABLE INITIALLY IMMEDIATE`` would
+    stay deferred for the rest of the transaction.
+
+    With *before_first_statement*, the checks wait until *schema_editor* executes its
+    first statement, so a change that turns out to need no DDL doesn't run them.
     """
+    if before_first_statement:
+        execute = schema_editor.execute
+
+        def flush_then_execute(*args, **kwargs):
+            del schema_editor.execute
+            flush_deferred_constraints(schema_editor)
+            return execute(*args, **kwargs)
+
+        schema_editor.execute = flush_then_execute
+        return
     schema_editor.execute('SET CONSTRAINTS ALL IMMEDIATE')
     if _DEFER_CONSTRAINTS_SQL not in schema_editor.deferred_sql:
         schema_editor.deferred_sql.append(_DEFER_CONSTRAINTS_SQL)
@@ -60,9 +78,14 @@ def flush_deferred_constraints(schema_editor):
 def deferred_constraints_flushed(connection):
     """
     Like ``flush_deferred_constraints()``, for DDL that runs in a savepoint and is
-    rolled back, such as a probe.  The checks run before the savepoint, so a pending
-    violation isn't mistaken for a failure of the probe.
+    rolled back, such as a probe.  Enter it outside the code that interprets the
+    probe's IntegrityError, so a pending violation raises as itself rather than as
+    the probe's failure.  Does nothing outside a transaction, where no checks can be
+    pending and PostgreSQL ignores SET CONSTRAINTS with a warning.
     """
+    if not connection.in_atomic_block:
+        yield
+        return
     with connection.cursor() as cursor:
         cursor.execute('SET CONSTRAINTS ALL IMMEDIATE')
     try:

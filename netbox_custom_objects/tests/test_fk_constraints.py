@@ -9,6 +9,7 @@ from dcim.models import Site
 from netbox_custom_objects.choices import ObjectFieldOnDeleteChoices
 from netbox_custom_objects.models import CustomObjectType, CustomObjectTypeConstraint, CustomObjectTypeField
 from netbox_custom_objects.tests.base import CustomObjectsTestCase, TransactionCleanupMixin, _fk_constraints
+from netbox_custom_objects.utilities import deferred_constraints_flushed
 from tenancy.models import Tenant
 from users.models import Owner
 
@@ -367,3 +368,38 @@ class DeferredConstraintsAfterSchemaChangeTestCase(TransactionCleanupMixin, Cust
             self._link_to_missing_target(self.links)
             self._create_target()
         self.assertEqual(self._linked_ids('links'), [1000])
+
+    def test_label_edit_leaves_pending_checks_alone(self):
+        """An edit that needs no DDL doesn't run the pending checks early."""
+        note = self.create_custom_object_type_field(self.src, name='note', type='text')
+        with transaction.atomic():
+            self._link_to_missing_target(self.links)
+            self._set(note, label='Remark')
+            self._create_target()
+        self.assertEqual(self._linked_ids('links'), [1000])
+
+    def test_rename_after_pending_events(self):
+        """A rename still runs the pending checks before its ALTER TABLE."""
+        note = self.create_custom_object_type_field(self.src, name='note', type='text')
+        owner = Owner.objects.create(name='dc owner')
+        with transaction.atomic():
+            self.src.get_model().objects.create(name='owned', owner=owner)
+            self._set(note, name='remark')
+        self.assertIn('remark', [f.name for f in self.src.fields.all()])
+
+    def test_probe_reports_pending_violation_as_itself(self):
+        """A pending FK violation isn't mistaken for existing objects breaking the constraint."""
+        note = self.create_custom_object_type_field(self.src, name='note', type='text')
+        constraint = CustomObjectTypeConstraint(
+            custom_object_type=self.src,
+            name='name_note',
+            field_schema_ids=[self.src.fields.get(name='name').schema_id, note.schema_id],
+        )
+        with self.assertRaises(IntegrityError), transaction.atomic():
+            self._link_to_missing_target(self.links)
+            constraint.full_clean()
+
+    def test_probe_flush_skipped_outside_transaction(self):
+        with CaptureQueriesContext(connection) as queries, deferred_constraints_flushed(connection):
+            pass
+        self.assertEqual(len(queries), 0)
