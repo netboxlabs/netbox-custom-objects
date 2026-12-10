@@ -19,14 +19,15 @@
 
     "slug": {
       "type": "string",
-      "description": "URL-friendly identifier (lowercase alphanumeric and hyphens).",
-      "pattern": "^[a-z0-9]+(-[a-z0-9]+)*$"
+      "description": "URL-friendly identifier containing ASCII letters, digits, hyphens and underscores.",
+      "pattern": "^[a-zA-Z0-9_-]+$",
+      "maxLength": 100
     },
 
     "related_object_type": {
       "type": "string",
       "description": "Reference to a NetBox object type. Built-in: 'app_label/model' (e.g. 'dcim/device'). Custom Object Type: 'custom-objects/<slug>'.",
-      "pattern": "^[a-z0-9_-]+/[a-z0-9_-]+$",
+      "pattern": "^(?:custom-objects/[a-zA-Z0-9_-]+|[a-z0-9_-]+/[a-z0-9_-]+)$",
       "examples": ["dcim/device", "ipam/prefix", "custom-objects/circuit"]
     },
 

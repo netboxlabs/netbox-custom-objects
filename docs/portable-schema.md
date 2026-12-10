@@ -160,7 +160,7 @@ YAML or JSON, and is used by the API endpoints before any DB access.
 | Key | Required | Description |
 |-----|----------|-------------|
 | `name` | yes | Internal name, must match identifier pattern. |
-| `slug` | yes | URL-safe slug. Used as the stable lookup key when applying. |
+| `slug` | yes | URL-safe identifier containing ASCII letters, digits, hyphens and underscores. Used to identify the type when applying a schema. |
 | `verbose_name` | no | Singular display name. |
 | `verbose_name_plural` | no | Plural display name. |
 | `version` | no | [PEP 440](https://peps.python.org/pep-0440/) version string for the schema (e.g. `"2.1.0"`). |

@@ -44,7 +44,7 @@ class SchemaRoundTripTestCase(CustomObjectsTestCase, TestCase):
         choices = self.create_choice_set(name='Round trip choices')
         cot = self.create_custom_object_type(
             name='rt_source',
-            slug='rt-source',
+            slug='rt_source',
             version='1.2.0',
             verbose_name='Round trip source',
             verbose_name_plural='Round trip sources',
@@ -134,12 +134,12 @@ class SchemaRoundTripTestCase(CustomObjectsTestCase, TestCase):
         and the self-reference points at the copy, so apply resolves a type created in the same document.
         """
         type_def = copy.deepcopy(self.document['types'][0])
-        type_def.update(name='rt_copy', slug='rt-copy')
+        type_def.update(name='rt_copy', slug='rt-copy_V2')
         for field_def in type_def['fields']:
             if field_def.get('related_name'):
                 field_def['related_name'] += '_copy'
-            if field_def.get('related_object_type') == 'custom-objects/rt-source':
-                field_def['related_object_type'] = 'custom-objects/rt-copy'
+            if field_def.get('related_object_type') == 'custom-objects/rt_source':
+                field_def['related_object_type'] = 'custom-objects/rt-copy_V2'
         return type_def
 
     def test_export_validates(self):
@@ -149,12 +149,12 @@ class SchemaRoundTripTestCase(CustomObjectsTestCase, TestCase):
     def test_applied_copy_exports_the_same_definition(self):
         type_def = self._copy_definition()
         apply_document({'schema_version': self.document['schema_version'], 'types': [type_def]})
-        self.assertEqual(export_cot(CustomObjectType.objects.get(slug='rt-copy')), type_def)
+        self.assertEqual(export_cot(CustomObjectType.objects.get(slug='rt-copy_V2')), type_def)
 
     def test_reapplying_the_copy_changes_nothing(self):
         type_def = self._copy_definition()
         apply_document({'schema_version': self.document['schema_version'], 'types': [type_def]})
-        exported = export_cot(CustomObjectType.objects.get(slug='rt-copy'))
+        exported = export_cot(CustomObjectType.objects.get(slug='rt-copy_V2'))
         (diff,) = diff_document({'schema_version': self.document['schema_version'], 'types': [exported]})
         self.assertFalse(diff.has_changes, diff)
 
