@@ -27,6 +27,7 @@ from netbox_custom_objects.models import (
     _reverse_accessors,
     model_in_generation,
 )
+from netbox_custom_objects.tables import CustomObjectTypeFieldTable
 
 from ..base import CustomObjectsTestCase
 
@@ -1833,15 +1834,71 @@ class ValidationBoundsTestCase(CustomObjectsTestCase, TestCase):
                         field.full_clean()
                     self.assertEqual(cm.exception.message_dict[attr], ['Must be a whole number for integer values.'])
 
-    def test_decimal_array_accepts_fractional_bounds(self):
-        field = CustomObjectTypeField(
-            custom_object_type=self.cot,
-            name='ratios',
-            type='array',
-            array_element_type='decimal',
-            validation_minimum=Decimal('0.5'),
+    def test_decimal_array_bounds_match_element_places(self):
+        def field(bound):
+            return CustomObjectTypeField(
+                custom_object_type=self.cot,
+                name='ratios',
+                type='array',
+                array_element_type='decimal',
+                validation_minimum=bound,
+            )
+
+        field(Decimal('0.12')).full_clean()
+        with self.assertRaises(ValidationError) as cm:
+            field(Decimal('0.125')).full_clean()
+        self.assertEqual(
+            cm.exception.message_dict['validation_minimum'],
+            ['Must have no more than 2 decimal places for decimal array elements.'],
         )
-        field.full_clean()
+
+    def test_non_finite_bounds_rejected(self):
+        for field_type in ('integer', 'decimal'):
+            for bound in (float('inf'), float('nan')):
+                with self.subTest(type=field_type, bound=bound):
+                    field = CustomObjectTypeField(
+                        custom_object_type=self.cot, name='n', type=field_type, default=1, validation_minimum=bound
+                    )
+                    with self.assertRaises(ValidationError) as cm:
+                        field.full_clean()
+                    self.assertIn('validation_minimum', cm.exception.message_dict)
+
+    def test_fractional_bound_digits_limited(self):
+        for bound, ok in (
+            (Decimal('12345678901.2345'), True),  # 15 digits
+            (Decimal('99999999999.99999'), False),  # too many places anyway
+            (Decimal('999999999999.9999'), False),  # 16 digits
+            (Decimal('1000000000000000000'), True),  # whole numbers can use the full width
+        ):
+            with self.subTest(bound=bound):
+                field = CustomObjectTypeField(
+                    custom_object_type=self.cot, name='ratio', type='decimal', validation_maximum=bound
+                )
+                if ok:
+                    field.full_clean()
+                else:
+                    with self.assertRaises(ValidationError):
+                        field.full_clean()
+
+    def test_bounds_shown_without_trailing_zeros(self):
+        self.create_custom_object_type_field(
+            self.cot, name='ratio', type='decimal', validation_minimum=Decimal('0.5'), validation_maximum=Decimal('100')
+        )
+        self.create_custom_object_type_field(
+            self.cot, name='ratios', type='array', array_element_type='decimal', validation_minimum=Decimal('0.5')
+        )
+        self.cot.refresh_from_db()
+        model = self.cot.get_model()
+        with self.assertRaisesMessage(ValidationError, 'greater than or equal to 0.5.'):
+            model(ratio=Decimal('0.1')).full_clean()
+        with self.assertRaisesMessage(ValidationError, 'less than or equal to 100.'):
+            model(ratio=Decimal('101')).full_clean()
+        with self.assertRaisesMessage(ValidationError, 'greater than or equal to 0.5.'):
+            model(ratios=[Decimal('0.1')]).full_clean()
+
+        table = CustomObjectTypeFieldTable(CustomObjectTypeField.objects.filter(name='ratio'))
+        row = table.rows[0]
+        self.assertEqual((row.get_cell('validation_minimum'), row.get_cell('validation_maximum')), ('0.5', '100'))
 
     def test_integer_field_limits_are_ints(self):
         field = self.create_custom_object_type_field(

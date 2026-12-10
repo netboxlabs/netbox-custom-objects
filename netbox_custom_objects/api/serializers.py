@@ -35,6 +35,7 @@ from netbox_custom_objects.models import (
     CustomObjectTypeConstraint,
     CustomObjectTypeField,
 )
+from netbox_custom_objects.schema.format import bound_to_document
 from netbox_custom_objects.utilities import predicate_field_ref
 from users.api.serializers_.owners import OwnerSerializer
 from utilities.api import get_serializer_for_model
@@ -229,6 +230,22 @@ class PolymorphicObjectSerializerField(serializers.Field):
             raise serializers.ValidationError(_('No matching object found.')) from None
 
 
+class ValidationBoundField(serializers.DecimalField):
+    """A field's minimum or maximum value, written as a whole number when it is one (1, not 1.0)."""
+
+    def __init__(self, **kwargs):
+        super().__init__(
+            max_digits=constants.VALIDATION_BOUND_MAX_DIGITS,
+            decimal_places=constants.VALIDATION_BOUND_DECIMAL_PLACES,
+            required=False,
+            allow_null=True,
+            **kwargs,
+        )
+
+    def to_representation(self, value):
+        return bound_to_document(value)
+
+
 class CustomObjectTypeFieldSerializer(NetBoxModelSerializer):
     url = serializers.HyperlinkedIdentityField(
         view_name='plugins-api:netbox_custom_objects-api:customobjecttypefield-detail'
@@ -239,6 +256,8 @@ class CustomObjectTypeFieldSerializer(NetBoxModelSerializer):
     related_object_type = serializers.SerializerMethodField()
     # Read-only nested representation of multiple allowed types (polymorphic)
     related_object_types = serializers.SerializerMethodField()
+    validation_minimum = ValidationBoundField()
+    validation_maximum = ValidationBoundField()
     # For polymorphic fields: list of {app_label, model} dicts
     related_object_types_input = serializers.ListField(
         child=serializers.DictField(),

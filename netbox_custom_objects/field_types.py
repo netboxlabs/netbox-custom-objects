@@ -47,6 +47,8 @@ from netbox_custom_objects.choices import (
 )
 from netbox_custom_objects.constants import (
     APP_LABEL,
+    ARRAY_DECIMAL_MAX_DIGITS,
+    ARRAY_DECIMAL_PLACES,
     CHOICE_VALUE_MAX_LENGTH,
     DECIMAL_MAX_DIGITS,
     DECIMAL_PLACES,
@@ -54,7 +56,7 @@ from netbox_custom_objects.constants import (
     URL_TITLE_MAX_LENGTH,
 )
 from netbox_custom_objects.model_fields import LaxURLModelField
-from netbox_custom_objects.utilities import extract_cot_id_from_model_name, generate_model
+from netbox_custom_objects.utilities import extract_cot_id_from_model_name, generate_model, normalize_bound
 from utilities.fields import ColorField
 from utilities.forms.fields import (
     CSVChoiceField,
@@ -598,9 +600,9 @@ class DecimalFieldType(FieldType):
         field_kwargs.update({'default': field.default, 'unique': field.unique})
         validators = []
         if field.validation_minimum is not None:
-            validators.append(MinValueValidator(field.validation_minimum))
+            validators.append(MinValueValidator(normalize_bound(field.validation_minimum)))
         if field.validation_maximum is not None:
-            validators.append(MaxValueValidator(field.validation_maximum))
+            validators.append(MaxValueValidator(normalize_bound(field.validation_maximum)))
         if validators:
             field_kwargs['validators'] = validators
         return models.DecimalField(
@@ -617,8 +619,8 @@ class DecimalFieldType(FieldType):
             decimal_places=DECIMAL_PLACES,
             required=field.required,
             allow_null=not field.required,
-            min_value=field.validation_minimum,
-            max_value=field.validation_maximum,
+            min_value=normalize_bound(field.validation_minimum),
+            max_value=normalize_bound(field.validation_maximum),
         )
 
     def get_form_field(self, field, **kwargs):
@@ -627,16 +629,16 @@ class DecimalFieldType(FieldType):
             initial=field.default,
             max_digits=DECIMAL_MAX_DIGITS,
             decimal_places=DECIMAL_PLACES,
-            min_value=field.validation_minimum,
-            max_value=field.validation_maximum,
+            min_value=normalize_bound(field.validation_minimum),
+            max_value=normalize_bound(field.validation_maximum),
         )
 
     def get_filterform_field(self, field, **kwargs):
         return forms.DecimalField(
             label=field,
             required=False,
-            min_value=field.validation_minimum,
-            max_value=field.validation_maximum,
+            min_value=normalize_bound(field.validation_minimum),
+            max_value=normalize_bound(field.validation_maximum),
         )
 
 
@@ -3208,7 +3210,7 @@ class ArrayFieldType(FieldType):
         element_type = field.array_element_type
         validators = []
         if field_validators and element_type in (ArrayElementTypeChoices.INTEGER, ArrayElementTypeChoices.DECIMAL):
-            to_bound = int_bound if element_type == ArrayElementTypeChoices.INTEGER else (lambda bound: bound)
+            to_bound = int_bound if element_type == ArrayElementTypeChoices.INTEGER else normalize_bound
             if field.validation_minimum is not None:
                 validators.append(MinValueValidator(to_bound(field.validation_minimum)))
             if field.validation_maximum is not None:
@@ -3218,7 +3220,9 @@ class ArrayFieldType(FieldType):
         if element_type == ArrayElementTypeChoices.INTEGER:
             return models.BigIntegerField(validators=validators)
         if element_type == ArrayElementTypeChoices.DECIMAL:
-            return models.DecimalField(max_digits=8, decimal_places=2, validators=validators)
+            return models.DecimalField(
+                max_digits=ARRAY_DECIMAL_MAX_DIGITS, decimal_places=ARRAY_DECIMAL_PLACES, validators=validators
+            )
         if element_type == ArrayElementTypeChoices.BOOLEAN:
             return models.BooleanField()
         if element_type == ArrayElementTypeChoices.DATE:
@@ -3263,10 +3267,10 @@ class ArrayFieldType(FieldType):
             )
         if element_type == ArrayElementTypeChoices.DECIMAL:
             return drf_serializers.DecimalField(
-                max_digits=8,
-                decimal_places=2,
-                min_value=field.validation_minimum,
-                max_value=field.validation_maximum,
+                max_digits=ARRAY_DECIMAL_MAX_DIGITS,
+                decimal_places=ARRAY_DECIMAL_PLACES,
+                min_value=normalize_bound(field.validation_minimum),
+                max_value=normalize_bound(field.validation_maximum),
             )
         if element_type == ArrayElementTypeChoices.BOOLEAN:
             return drf_serializers.BooleanField()

@@ -558,11 +558,18 @@ def predicate_field_ref(value):
     return None
 
 
+def normalize_bound(value):
+    """A stored validation bound without trailing zeros: 0.5 rather than 0.5000, and 5 rather than 5.0000."""
+    if not isinstance(value, decimal.Decimal) or not value.is_finite():
+        return value
+    if value == value.to_integral_value():
+        return value.quantize(decimal.Decimal(1))
+    return value.normalize()
+
+
 def format_bound(value):
-    """A validation bound as people write it: 0.5 rather than 0.5000, and 5 rather than 5.0000."""
-    if isinstance(value, decimal.Decimal):
-        return f'{value.normalize():f}'
-    return str(value)
+    """A validation bound as people write it, for messages and tables."""
+    return '' if value is None else str(normalize_bound(value))
 
 
 def extract_cot_id_from_model_name(model_name: str) -> str | None:

@@ -80,9 +80,13 @@ from netbox_custom_objects.choices import (
 )
 from netbox_custom_objects.constants import (
     APP_LABEL,
+    ARRAY_DECIMAL_PLACES,
     CONFIG_CONTEXT_DIMENSION_FIELDS,
     DISPLAY_EXPRESSION_SEARCH_WEIGHT,
     RESERVED_FIELD_NAMES,
+    VALIDATION_BOUND_DECIMAL_PLACES,
+    VALIDATION_BOUND_FRACTIONAL_DIGITS,
+    VALIDATION_BOUND_MAX_DIGITS,
 )
 from netbox_custom_objects.field_types import (
     FIELD_TYPE_CLASS,
@@ -4062,18 +4066,16 @@ class CustomObjectTypeField(CloningMixin, ExportTemplatesMixin, ChangeLoggedMode
         help_text=_('Fields with higher weights appear lower in a form.'),
     )
     validation_minimum = models.DecimalField(
-        # Wide enough for any whole-number bound an integer field's bigint column can hold.
-        max_digits=23,
-        decimal_places=4,
+        max_digits=VALIDATION_BOUND_MAX_DIGITS,
+        decimal_places=VALIDATION_BOUND_DECIMAL_PLACES,
         blank=True,
         null=True,
         verbose_name=_('minimum value'),
         help_text=_('Minimum allowed value (for numeric fields)'),
     )
     validation_maximum = models.DecimalField(
-        # Wide enough for any whole-number bound an integer field's bigint column can hold.
-        max_digits=23,
-        decimal_places=4,
+        max_digits=VALIDATION_BOUND_MAX_DIGITS,
+        decimal_places=VALIDATION_BOUND_DECIMAL_PLACES,
         blank=True,
         null=True,
         verbose_name=_('maximum value'),
@@ -4499,6 +4501,12 @@ class CustomObjectTypeField(CloningMixin, ExportTemplatesMixin, ChangeLoggedMode
     def clean(self):
         super().clean()
 
+        # A YAML document can give .inf or .nan as a limit; nothing can be compared with those.
+        for attr in ('validation_minimum', 'validation_maximum'):
+            bound = getattr(self, attr)
+            if isinstance(bound, (float, decimal.Decimal)) and not decimal.Decimal(bound).is_finite():
+                raise ValidationError({attr: _('Must be a finite number.')})
+
         # A field cannot serve as both the primary display name and a context field
         if self.primary and self.context:
             raise ValidationError(_('A field cannot be both the primary display field and a context field.'))
@@ -4568,14 +4576,43 @@ class CustomObjectTypeField(CloningMixin, ExportTemplatesMixin, ChangeLoggedMode
             if self.validation_maximum:
                 raise ValidationError({'validation_maximum': _('A maximum value may be set only for numeric fields')})
 
-        # An integer field holds whole numbers, so its bounds must be whole numbers too.
+        # Limits must fit the values they bound: whole numbers for integers, and no more decimal
+        # places than a decimal array's elements have.
         if self.type == CustomFieldTypeChoices.TYPE_INTEGER or (
             is_array and self.array_element_type == ArrayElementTypeChoices.INTEGER
         ):
-            for attr in ('validation_minimum', 'validation_maximum'):
-                bound = getattr(self, attr)
-                if bound is not None and bound != int(bound):
-                    raise ValidationError({attr: _('Must be a whole number for integer values.')})
+            places, places_message = 0, _('Must be a whole number for integer values.')
+        elif is_array and self.array_element_type == ArrayElementTypeChoices.DECIMAL:
+            places = ARRAY_DECIMAL_PLACES
+            places_message = _('Must have no more than {places} decimal places for decimal array elements.').format(
+                places=ARRAY_DECIMAL_PLACES
+            )
+        else:
+            places = None
+        for attr in ('validation_minimum', 'validation_maximum'):
+            bound = getattr(self, attr)
+            if bound is None or isinstance(bound, bool):
+                continue
+            try:
+                bound = decimal.Decimal(str(bound))
+                too_precise = places is not None and bound != round(bound, places)
+                # The schema format writes a fractional limit as a float, which holds only so many digits.
+                too_long = (
+                    bound != bound.to_integral_value()
+                    and len(bound.normalize().as_tuple().digits) > VALIDATION_BOUND_FRACTIONAL_DIGITS
+                )
+            except (decimal.InvalidOperation, ValueError):
+                continue  # not a number the field can store; its own validation reports it
+            if too_precise:
+                raise ValidationError({attr: places_message})
+            if too_long:
+                raise ValidationError(
+                    {
+                        attr: _('A limit with decimal places can have no more than {digits} digits in total.').format(
+                            digits=VALIDATION_BOUND_FRACTIONAL_DIGITS
+                        )
+                    }
+                )
 
         # Regex validation can be set only for text fields
         regex_types = (

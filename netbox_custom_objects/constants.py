@@ -18,6 +18,15 @@ APP_LABEL = 'netbox_custom_objects'
 # NetBox's custom fields (issue #769).
 DECIMAL_MAX_DIGITS = 16
 DECIMAL_PLACES = 4
+# Array elements of type decimal are stored with less precision than decimal fields.
+ARRAY_DECIMAL_MAX_DIGITS = 8
+ARRAY_DECIMAL_PLACES = 2
+# A field's minimum and maximum values: 4 decimal places, as in core, and wide enough
+# for any whole-number limit an integer field's bigint column can hold.
+VALIDATION_BOUND_MAX_DIGITS = 23
+VALIDATION_BOUND_DECIMAL_PLACES = 4
+# Digits a fractional limit may have, so a document number (a float) holds it exactly.
+VALIDATION_BOUND_FRACTIONAL_DIGITS = 15
 CHOICE_VALUE_MAX_LENGTH = 100
 URL_MAX_LENGTH = 200
 URL_TITLE_MAX_LENGTH = 200

@@ -445,6 +445,8 @@ def _apply_field_alter(cot, fc) -> None:
         elif attr == 'related_object_types':
             # M2M — defer until after save().
             pending_m2m['related_object_types'] = schema_val or []
+        elif attr in ('validation_minimum', 'validation_maximum'):
+            setattr(field, attr, bound_from_document(schema_val))
         else:
             setattr(field, attr, schema_val)
 

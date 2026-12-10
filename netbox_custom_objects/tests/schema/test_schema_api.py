@@ -13,6 +13,7 @@ Covers:
 - YAML request/response support
 """
 
+import json
 from decimal import Decimal
 from unittest import mock
 
@@ -551,6 +552,49 @@ class SchemaValidationBoundsTestCase(_SchemaAPIBase):
         resp = self.client.post(self.apply_url, data=self._apply_body(doc), format='json')
         self.assertEqual(resp.status_code, status.HTTP_400_BAD_REQUEST)
         self.assertIn('whole number', resp.data['detail'])
+
+    def test_apply_changes_existing_bound(self):
+        self.client.post(self.apply_url, data=self._apply_body(self._doc(validation_minimum=0.5)), format='json')
+        doc = self._doc(validation_minimum=0.1, validation_maximum=99.99)
+        resp = self.client.post(self.apply_url, data=self._apply_body(doc), format='json')
+        self.assertEqual(resp.status_code, status.HTTP_200_OK, resp.data)
+        field = CustomObjectTypeField.objects.get(custom_object_type__slug='bounds', name='ratio')
+        self.assertEqual((field.validation_minimum, field.validation_maximum), (Decimal('0.1'), Decimal('99.99')))
+        resp = self.client.post(self.preview_url, data=doc, format='json')
+        self.assertFalse(resp.data['diffs'][0]['has_changes'])
+
+    def test_yaml_non_finite_bound_returns_400(self):
+        for field_type, bound in (('integer', '.inf'), ('decimal', '.nan')):
+            with self.subTest(type=field_type, bound=bound):
+                body = (
+                    'schema:\n'
+                    '  schema_version: "1"\n'
+                    '  types:\n'
+                    '    - name: bounds\n'
+                    '      slug: bounds\n'
+                    '      fields:\n'
+                    f'        - {{id: 1, name: n, type: {field_type}, default: 1, validation_minimum: {bound}}}\n'
+                )
+                resp = self.client.post(self.apply_url, data=body, content_type='application/yaml')
+                self.assertEqual(resp.status_code, status.HTTP_400_BAD_REQUEST, resp.content)
+                self.assertFalse(CustomObjectType.objects.filter(slug='bounds').exists())
+                preview = body.replace('schema:\n', '', 1).replace('\n  ', '\n')[2:]
+                resp = self.client.post(self.preview_url, data=preview, content_type='application/yaml')
+                self.assertEqual(resp.status_code, status.HTTP_400_BAD_REQUEST, resp.content)
+
+    def test_field_api_writes_whole_bounds_as_ints(self):
+        cot = self.create_custom_object_type(name='bounds', slug='bounds')
+        field = self.create_custom_object_type_field(
+            cot, name='cores', type='integer', validation_minimum=1, validation_maximum=128
+        )
+        self._grant(CustomObjectTypeField, ['view'])
+        resp = self.client.get(
+            reverse('plugins-api:netbox_custom_objects-api:customobjecttypefield-detail', args=[field.pk])
+        )
+        self.assertEqual(resp.status_code, status.HTTP_200_OK)
+        data = json.loads(resp.content)
+        self.assertEqual((data['validation_minimum'], data['validation_maximum']), (1, 128))
+        self.assertIs(type(data['validation_minimum']), int)
 
     def test_field_api_accepts_fractional_bound(self):
         cot = self.create_custom_object_type(name='bounds', slug='bounds')
