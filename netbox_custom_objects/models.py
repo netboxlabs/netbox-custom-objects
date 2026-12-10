@@ -101,7 +101,9 @@ from netbox_custom_objects.utilities import (
     _is_through_model,
     _suppress_clear_cache,
     _through_source,
+    deferred_constraints_flushed,
     extract_cot_id_from_model_name,
+    flush_deferred_constraints,
     generate_model,
     is_branching_enabled,
     predicate_field_ref,
@@ -1022,9 +1024,8 @@ def _schema_add_field(fi, model, schema_editor, schema_conn):
         logger.debug('_schema_add_field: %r already exists on %s, skipping', mf.column, model._meta.db_table)
         return mf
 
-    # Flush any pending DEFERRABLE FK trigger events (e.g. owner_id from OwnerMixin)
-    # before ALTER TABLE; PostgreSQL rejects ADD COLUMN when deferred triggers are pending.
-    schema_editor.execute('SET CONSTRAINTS ALL IMMEDIATE')
+    # Pending deferred FK checks (e.g. owner_id from OwnerMixin) would block ADD COLUMN.
+    flush_deferred_constraints(schema_editor)
     schema_editor.add_field(model, mf)
     if fi.type == CustomFieldTypeChoices.TYPE_MULTIOBJECT:
         ft.create_m2m_table(fi, model, fi.name, schema_conn=schema_conn, field=mf)
@@ -1067,9 +1068,8 @@ def _schema_remove_field(fi, model, schema_editor, schema_conn=None, existing_ta
         # M2M has no column on the parent table — nothing further to remove.
         return
 
-    # Flush any pending DEFERRABLE FK trigger events before ALTER TABLE;
-    # otherwise PostgreSQL raises "pending trigger events" when removing a FK field.
-    schema_editor.execute('SET CONSTRAINTS ALL IMMEDIATE')
+    # Pending deferred FK checks would block ALTER TABLE ... DROP COLUMN.
+    flush_deferred_constraints(schema_editor)
     if _object_field_target_missing(fi):
         # E.g. a branch syncing the target type's deletion from main: the field's model field
         # can't be built, so drop its column by name.  Its FK constraint and index go with it.
@@ -3702,6 +3702,8 @@ class CustomObjectType(NetBoxModel):
                 current_request.reset(request_token)
 
         with schema_conn.schema_editor() as schema_editor:
+            # Pending deferred FK checks would block the DROP TABLEs below.
+            flush_deferred_constraints(schema_editor)
             # Drop through tables before the main table (FKs).  Existence checks
             # use schema_conn so they target the active branch's schema.
             for through_model in getattr(model, '_through_models', []):
@@ -3727,8 +3729,6 @@ class CustomObjectType(NetBoxModel):
                     cleared.append((through, through._meta.auto_created))
                     through._meta.auto_created = False
             try:
-                # Flush DEFERRABLE FK triggers so PG doesn't reject the DROP.
-                schema_editor.execute('SET CONSTRAINTS ALL IMMEDIATE')
                 schema_editor.delete_model(model)
             finally:
                 for through, original in cleared:
@@ -4625,7 +4625,11 @@ class CustomObjectTypeField(CloningMixin, ExportTemplatesMixin, ChangeLoggedMode
             # fail outright if the table only exists in the branch schema.
             probe_conn = _get_schema_connection()
             try:
-                with transaction.atomic(using=probe_conn.alias), probe_conn.schema_editor() as test_schema_editor:
+                with (
+                    deferred_constraints_flushed(probe_conn),
+                    transaction.atomic(using=probe_conn.alias),
+                    probe_conn.schema_editor() as test_schema_editor,
+                ):
                     test_schema_editor.alter_field(model, old_field, model_field)
                     # If we get here, the constraint was applied successfully
                     # Now raise a custom exception to rollback the test transaction
@@ -5320,11 +5324,10 @@ class CustomObjectTypeField(CloningMixin, ExportTemplatesMixin, ChangeLoggedMode
         # data rewritten but the field record un-persisted (or vice versa).
         with transaction.atomic(using=schema_conn.alias):
             with schema_conn.schema_editor() as schema_editor:
+                # Pending deferred FK checks would block the ALTER TABLE below.
+                flush_deferred_constraints(schema_editor)
                 if self._state.adding:
                     if self.type == CustomObjectFieldTypeChoices.TYPE_COORDINATES:
-                        # Flush pending DEFERRABLE FK trigger events before ALTER TABLE,
-                        # as _schema_add_field does.
-                        schema_editor.execute('SET CONSTRAINTS ALL IMMEDIATE')
                         # Coordinates expand into two concrete columns (latitude/longitude).
                         for column_name, model_field in field_type.get_model_field(self).items():
                             bind_for_ddl(model_field, model, column_name)
@@ -5566,11 +5569,9 @@ class CustomObjectTypeField(CloningMixin, ExportTemplatesMixin, ChangeLoggedMode
             _unwire_polymorphic_reverse_descriptors(self)
 
         with schema_conn.schema_editor() as schema_editor:
-            # Flush deferred FK trigger events before any ALTER TABLE or DROP TABLE.
-            # PostgreSQL rejects DDL with "pending trigger events" when a row
-            # deletion (e.g. from the branching revert path) has queued events on
-            # a DEFERRABLE FK column.  Guards all removal paths below.
-            schema_editor.execute('SET CONSTRAINTS ALL IMMEDIATE')
+            # Pending deferred FK checks (e.g. from a row deletion on the branching
+            # revert path) would block any ALTER TABLE or DROP TABLE below.
+            flush_deferred_constraints(schema_editor)
             if self.type == CustomObjectFieldTypeChoices.TYPE_COORDINATES:
                 # Drop both backing columns (latitude/longitude).
                 for column_name, model_field in field_type.get_model_field(self).items():
@@ -6191,7 +6192,11 @@ class CustomObjectTypeConstraint(ChangeLoggedModel):
         # Route through the branch's connection so the probe runs in the active schema.
         probe_conn = _get_schema_connection()
         try:
-            with transaction.atomic(using=probe_conn.alias), probe_conn.schema_editor() as schema_editor:
+            with (
+                deferred_constraints_flushed(probe_conn),
+                transaction.atomic(using=probe_conn.alias),
+                probe_conn.schema_editor() as schema_editor,
+            ):
                 _drop_db_constraint(schema_editor, model, constraint.name)
                 schema_editor.add_constraint(model, constraint)
                 raise UniquenessConstraintTestError()
@@ -6253,6 +6258,7 @@ class CustomObjectTypeConstraint(ChangeLoggedModel):
 
         with transaction.atomic(using=schema_conn.alias):
             with schema_conn.schema_editor() as schema_editor:
+                flush_deferred_constraints(schema_editor)
                 if previous and previous != (self.name, self.type):
                     _drop_db_constraint(schema_editor, model, self.get_db_name(self.custom_object_type_id, *previous))
                 # Drop and re-create, so a replayed save (branch merge) is idempotent.
@@ -6272,6 +6278,7 @@ class CustomObjectTypeConstraint(ChangeLoggedModel):
         model = self.custom_object_type.get_model()
         with transaction.atomic(using=schema_conn.alias):
             with schema_conn.schema_editor() as schema_editor:
+                flush_deferred_constraints(schema_editor)
                 _drop_db_constraint(schema_editor, model, self.db_name)
             self.custom_object_type.clear_model_cache(self.custom_object_type_id)
             self.custom_object_type.snapshot()

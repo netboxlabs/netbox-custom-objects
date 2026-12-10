@@ -13,7 +13,9 @@ from netbox_custom_objects.constants import APP_LABEL
 
 __all__ = (
     'build_map_url',
+    'deferred_constraints_flushed',
     'extract_cot_id_from_model_name',
+    'flush_deferred_constraints',
     'generate_model',
     'get_viewname',
     'install_clear_cache_suppressor',
@@ -33,6 +35,44 @@ def is_branching_enabled():
     when the plugin isn't enabled.
     """
     return apps.is_installed('netbox_branching')
+
+
+_DEFER_CONSTRAINTS_SQL = 'SET CONSTRAINTS ALL DEFERRED'
+
+
+def flush_deferred_constraints(schema_editor):
+    """
+    Run pending deferred constraint checks before DDL, and defer them again afterwards.
+
+    PostgreSQL rejects ALTER TABLE and DROP TABLE on a table with pending deferred
+    trigger events, so DDL needs ``SET CONSTRAINTS ALL IMMEDIATE`` first.  That setting
+    lasts for the rest of the transaction, though, and would stop a branch merge from
+    inserting rows ahead of the objects they reference.  Constraints go back to
+    deferred once *schema_editor* has run its deferred SQL, as Django's own
+    ``check_constraints()`` does.
+    """
+    schema_editor.execute('SET CONSTRAINTS ALL IMMEDIATE')
+    if _DEFER_CONSTRAINTS_SQL not in schema_editor.deferred_sql:
+        schema_editor.deferred_sql.append(_DEFER_CONSTRAINTS_SQL)
+
+
+@contextmanager
+def deferred_constraints_flushed(connection):
+    """
+    Like ``flush_deferred_constraints()``, for DDL that runs in a savepoint and is
+    rolled back, such as a probe.  The checks run before the savepoint, so a pending
+    violation isn't mistaken for a failure of the probe.
+    """
+    with connection.cursor() as cursor:
+        cursor.execute('SET CONSTRAINTS ALL IMMEDIATE')
+    try:
+        yield
+    finally:
+        # A probe signals success by raising; the outer transaction is still usable
+        # unless the error escaped the probe's savepoint.
+        if not connection.needs_rollback:
+            with connection.cursor() as cursor:
+                cursor.execute(_DEFER_CONSTRAINTS_SQL)
 
 
 def build_map_url(latitude, longitude):

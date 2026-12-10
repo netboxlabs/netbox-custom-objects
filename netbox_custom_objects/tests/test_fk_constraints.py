@@ -7,7 +7,7 @@ from django.test.utils import CaptureQueriesContext
 from core.models import ObjectType
 from dcim.models import Site
 from netbox_custom_objects.choices import ObjectFieldOnDeleteChoices
-from netbox_custom_objects.models import CustomObjectType, CustomObjectTypeField
+from netbox_custom_objects.models import CustomObjectType, CustomObjectTypeConstraint, CustomObjectTypeField
 from netbox_custom_objects.tests.base import CustomObjectsTestCase, TransactionCleanupMixin, _fk_constraints
 from tenancy.models import Tenant
 from users.models import Owner
@@ -77,6 +77,7 @@ class ObjectFieldFKConstraintTestCase(CustomObjectsTestCase, TestCase):
         site = Site.objects.create(name='Gone', slug='gone')
         self.cot.get_model().objects.create(name='o', site=site)
         with connection.cursor() as cursor:
+            cursor.execute('SET CONSTRAINTS ALL IMMEDIATE')
             cursor.execute(f'ALTER TABLE "{self.table}" DROP CONSTRAINT "{self.table}_site_id_fk"')
             cursor.execute('DELETE FROM dcim_site WHERE id = %s', [site.pk])
 
@@ -109,6 +110,7 @@ class ObjectFieldFKConstraintTestCase(CustomObjectsTestCase, TestCase):
     def test_ensure_all_fk_constraints_restores_missing_constraint(self):
         self._create_field(ObjectFieldOnDeleteChoices.CASCADE)
         with connection.cursor() as cursor:
+            cursor.execute('SET CONSTRAINTS ALL IMMEDIATE')
             cursor.execute(f'ALTER TABLE "{self.table}" DROP CONSTRAINT "{self.table}_site_id_fk"')
         self.cot._ensure_all_fk_constraints()
         self.assertEqual(self._constraints(), [('dcim_site', 'c')])
@@ -284,3 +286,84 @@ class ObjectFieldFKConstraintCommitTestCase(TransactionCleanupMixin, CustomObjec
             _fk_constraints(src.get_database_table_name(), 'tgt_id'),
             [(tgt.get_database_table_name(), 'c')],
         )
+
+
+class DeferredConstraintsAfterSchemaChangeTestCase(TransactionCleanupMixin, CustomObjectsTestCase, TransactionTestCase):
+    """A schema change checks pending deferred constraints before its DDL, then defers
+    them again, so a branch merge can keep inserting rows ahead of their targets."""
+
+    def setUp(self):
+        super().setUp()
+        self.tgt = self.create_custom_object_type(name='dctgt', slug='dc-tgt')
+        self.create_custom_object_type_field(self.tgt, name='name', type='text', primary=True)
+        self.src = self.create_custom_object_type(name='dcsrc', slug='dc-src')
+        self.create_custom_object_type_field(self.src, name='name', type='text', primary=True)
+        self.links = self.create_custom_object_type_field(
+            self.src, name='links', type='multiobject', related_object_type=self.tgt.object_type
+        )
+        self.source = self.src.get_model().objects.create(name='s')
+
+    def _link_to_missing_target(self, field, target_id=1000):
+        """Insert a through row pointing at a target that doesn't exist yet."""
+        with connection.cursor() as cursor:
+            cursor.execute(
+                f'INSERT INTO "{field.through_table_name}" (source_id, target_id) VALUES (%s, %s)',
+                [self.source.pk, target_id],
+            )
+
+    def _create_target(self, target_id=1000):
+        self.tgt.refresh_from_db()
+        self.tgt.get_model().objects.create(id=target_id, name='t')
+
+    def _linked_ids(self, field_name):
+        self.src.refresh_from_db()
+        source = self.src.get_model().objects.get(pk=self.source.pk)
+        return list(getattr(source, field_name).values_list('pk', flat=True))
+
+    def test_field_add_leaves_constraints_deferred(self):
+        with transaction.atomic():
+            self.create_custom_object_type_field(self.src, name='note', type='text')
+            self._link_to_missing_target(self.links)
+            self._create_target()
+        self.assertEqual(self._linked_ids('links'), [1000])
+
+    def test_field_delete_leaves_constraints_deferred(self):
+        note = self.create_custom_object_type_field(self.src, name='note', type='text')
+        with transaction.atomic():
+            CustomObjectTypeField.objects.get(pk=note.pk).delete()
+            self._link_to_missing_target(self.links)
+            self._create_target()
+        self.assertEqual(self._linked_ids('links'), [1000])
+
+    def test_new_through_table_target_fk_is_deferred(self):
+        with transaction.atomic():
+            more = self.create_custom_object_type_field(
+                self.src, name='more', type='multiobject', related_object_type=self.tgt.object_type
+            )
+            self._link_to_missing_target(more)
+            self._create_target()
+        self.assertEqual(self._linked_ids('more'), [1000])
+
+    def test_missing_target_still_fails_at_commit(self):
+        with self.assertRaises(IntegrityError), transaction.atomic():
+            self.create_custom_object_type_field(self.src, name='note', type='text')
+            self._link_to_missing_target(self.links)
+
+    def test_constraint_add_after_pending_events(self):
+        """Rows inserted after a field add queue deferred checks on the table that the
+        constraint's ALTER TABLE then touches."""
+        owner = Owner.objects.create(name='dc owner')
+        with transaction.atomic():
+            note = self.create_custom_object_type_field(self.src, name='note', type='text')
+            self.src.refresh_from_db()
+            self.src.get_model().objects.create(name='owned', owner=owner)
+            constraint = CustomObjectTypeConstraint(
+                custom_object_type=self.src,
+                name='name_note',
+                field_schema_ids=[self.src.fields.get(name='name').schema_id, note.schema_id],
+            )
+            constraint.full_clean()
+            constraint.save()
+            self._link_to_missing_target(self.links)
+            self._create_target()
+        self.assertEqual(self._linked_ids('links'), [1000])
