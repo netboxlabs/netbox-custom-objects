@@ -54,7 +54,11 @@ from netbox_custom_objects.constants import (
     URL_TITLE_MAX_LENGTH,
 )
 from netbox_custom_objects.model_fields import LaxURLModelField
-from netbox_custom_objects.utilities import extract_cot_id_from_model_name, generate_model
+from netbox_custom_objects.utilities import (
+    extract_cot_id_from_model_name,
+    flush_deferred_constraints,
+    generate_model,
+)
 from utilities.fields import ColorField
 from utilities.forms.fields import (
     CSVChoiceField,
@@ -1337,12 +1341,10 @@ class ObjectFieldType(FieldType):
         ct_field_name = f'{field_instance.name}_content_type'
         oid_field_name = f'{field_instance.name}_object_id'
 
-        # Flush deferred FK trigger events before ALTER TABLE; PostgreSQL rejects
-        # column removal with "pending trigger events" when a row deletion (from
-        # the revert path) has queued events on a DEFERRABLE FK column.
-        # Also called by CustomObjectTypeField.delete() for the full removal block,
-        # but kept here so this method is self-contained when called directly.
-        schema_editor.execute('SET CONSTRAINTS ALL IMMEDIATE')
+        # Pending deferred FK checks (e.g. from a row deletion on the revert path)
+        # would block the ALTER TABLE.  CustomObjectTypeField.delete() also does
+        # this, but it's kept here so this method is self-contained.
+        flush_deferred_constraints(schema_editor, [model._meta.db_table])
         try:
             oid_field = model._meta.get_field(oid_field_name)
             schema_editor.remove_field(model, oid_field)
@@ -1704,10 +1706,8 @@ class MultiObjectFieldType(FieldType):
                 # The real DB-level FK is added separately in create_m2m_table
                 # as DEFERRABLE INITIALLY DEFERRED so iterative branch merges
                 # (time-ordered) can insert through rows before the target CO
-                # exists.  An earlier SET CONSTRAINTS ALL IMMEDIATE in the same
-                # transaction *does* cover a constraint created afterwards, so
-                # create_m2m_table re-defers it by name; db_constraint=False
-                # prevents Django from creating a non-deferrable FK here.
+                # exists.  db_constraint=False keeps Django from creating its own
+                # FK here, which it would switch to IMMEDIATE on creation.
                 db_constraint=False,
             ),
         }
@@ -2026,20 +2026,10 @@ class MultiObjectFieldType(FieldType):
                 # to main's table, and the branch needs its own.
                 if not _table_exists(table_name, connection):
                     schema_editor.create_model(through)
-                    # Add the target FK as DEFERRABLE INITIALLY DEFERRED.
-                    # get_through_model uses db_constraint=False so Django
-                    # doesn't create a non-deferrable FK automatically.
-                    # _schema_add_field calls SET CONSTRAINTS ALL IMMEDIATE
-                    # before invoking create_m2m_table; in PostgreSQL this
-                    # applies to the entire transaction including constraints
-                    # created afterward.  We therefore:
-                    #   1. Add the constraint as DEFERRABLE INITIALLY DEFERRED
-                    #   2. Immediately re-defer it by name so it is DEFERRED
-                    #      for the rest of the merge transaction
-                    # This lets iterative branch merges (time-ordered) insert
-                    # through rows before the referenced target CO exists; the
-                    # FK check is deferred to transaction commit, by which
-                    # point all CO CREATEs have been applied.
+                    # Add the target FK as DEFERRABLE INITIALLY DEFERRED, so
+                    # iterative branch merges (time-ordered) can insert through
+                    # rows before the referenced target CO exists; the check runs
+                    # at commit, by which point all CO CREATEs have been applied.
                     to_table = to_model._meta.db_table
                     to_pk = to_model._meta.pk.column
                     digest = hashlib.sha1(table_name.encode()).hexdigest()[:8]
@@ -2052,11 +2042,6 @@ class MultiObjectFieldType(FieldType):
                             con=connection.ops.quote_name(fk_conname),
                             ref=connection.ops.quote_name(to_table),
                             pk=connection.ops.quote_name(to_pk),
-                        )
-                    )
-                    cursor.execute(
-                        'SET CONSTRAINTS {} DEFERRED'.format(
-                            connection.ops.quote_name(fk_conname),
                         )
                     )
 

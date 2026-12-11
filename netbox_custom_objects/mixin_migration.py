@@ -36,7 +36,7 @@ import logging
 
 from django.db import DEFAULT_DB_ALIAS, connections, transaction
 
-from netbox_custom_objects.utilities import is_branching_enabled
+from netbox_custom_objects.utilities import flush_deferred_constraints, is_branching_enabled
 
 logger = logging.getLogger(__name__)
 
@@ -160,9 +160,8 @@ def heal_unmasked_fields(cot, model, schema_conn):
         return
 
     with schema_conn.schema_editor() as schema_editor:
-        # Flush pending DEFERRABLE FK trigger events before ALTER TABLE, matching
-        # every other add_field() call site in this codebase.
-        schema_editor.execute('SET CONSTRAINTS ALL IMMEDIATE')
+        # Pending deferred FK checks would block ADD COLUMN.
+        flush_deferred_constraints(schema_editor, [model._meta.db_table])
         for field in missing:
             schema_editor.add_field(model, field)
 
@@ -254,9 +253,8 @@ def heal_cot(cot, verbosity=1, dry_run=False, using=DEFAULT_DB_ALIAS):
 
         try:
             with connections[using].schema_editor() as editor:
-                # Flush pending DEFERRABLE FK trigger events before ALTER TABLE;
-                # PostgreSQL rejects ADD COLUMN when deferred triggers are pending.
-                editor.execute('SET CONSTRAINTS ALL IMMEDIATE')
+                # Pending deferred FK checks would block ADD COLUMN.
+                flush_deferred_constraints(editor, [model._meta.db_table])
                 editor.add_field(model, field)
             added.append(col_name)
             if verbosity >= 1:

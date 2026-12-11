@@ -2294,6 +2294,7 @@ class MultiObjectFieldTypeTestCase(FieldTypeTestCase):
         obj.things.add(Site.objects.create(name='Replay Site', slug='replay-site'))
         data = model.objects.get(pk=obj.pk).serialize_object()
         with connection.cursor() as cursor:
+            cursor.execute('SET CONSTRAINTS ALL IMMEDIATE')
             cursor.execute(f'DROP TABLE "{field.through_table_name}"')
 
         with transaction.atomic():

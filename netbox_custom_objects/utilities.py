@@ -13,7 +13,9 @@ from netbox_custom_objects.constants import APP_LABEL
 
 __all__ = (
     'build_map_url',
+    'deferred_constraints_flushed',
     'extract_cot_id_from_model_name',
+    'flush_deferred_constraints',
     'generate_model',
     'get_viewname',
     'install_clear_cache_suppressor',
@@ -33,6 +35,123 @@ def is_branching_enabled():
     when the plugin isn't enabled.
     """
     return apps.is_installed('netbox_branching')
+
+
+_DEFER_CONSTRAINTS_SQL = 'SET CONSTRAINTS ALL DEFERRED'
+
+# Deferrable constraints with pending checks that DDL on the given tables would trip
+# over: those on the tables themselves, outgoing or incoming, and those on any table
+# referenced by a FK constraint the DDL drops.  quote_ident() keeps to_regclass() from
+# folding case, and from failing on a name that needs quoting.
+_PENDING_CONSTRAINTS_SQL = """
+    WITH rels AS (
+        SELECT to_regclass(quote_ident(t)) AS oid FROM unnest(%s::text[]) AS t
+        UNION
+        SELECT c.confrelid
+        FROM unnest(%s::text[], %s::text[]) AS d(t, col)
+        JOIN pg_constraint c ON c.contype = 'f' AND c.conrelid = to_regclass(quote_ident(d.t))
+        JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = ANY(c.conkey) AND a.attname = d.col
+    )
+    SELECT quote_ident(n.nspname) || '.' || quote_ident(c.conname)
+    FROM pg_constraint c
+    JOIN pg_namespace n ON n.oid = c.connamespace
+    WHERE c.condeferrable
+      AND (c.conrelid IN (SELECT oid FROM rels) OR c.confrelid IN (SELECT oid FROM rels))
+    ORDER BY 1
+"""
+
+
+def _pending_constraints_sql(connection, tables, dropped_fk_columns):
+    """
+    ``SET CONSTRAINTS ... IMMEDIATE`` for the constraints whose pending checks would
+    block DDL on *tables*, or ``None`` if there are none.  See
+    ``flush_deferred_constraints()``.
+    """
+    tables = list(dict.fromkeys(tables))
+    dropped_fk_columns = list(dropped_fk_columns)
+    with connection.cursor() as cursor:
+        cursor.execute(
+            _PENDING_CONSTRAINTS_SQL,
+            [tables, [t for t, _ in dropped_fk_columns], [c for _, c in dropped_fk_columns]],
+        )
+        names = [row[0] for row in cursor.fetchall()]
+    if not names:
+        return None
+    return f'SET CONSTRAINTS {", ".join(names)} IMMEDIATE'
+
+
+def flush_deferred_constraints(schema_editor, tables, dropped_fk_columns=(), before_first_statement=False):
+    """
+    Run pending deferred constraint checks that would block DDL on *tables*, and defer
+    them again afterwards.
+
+    PostgreSQL rejects ALTER TABLE and DROP TABLE on a table with pending deferred
+    trigger events, so DDL needs the constraints behind them set to IMMEDIATE first.
+    That covers the deferrable constraints on *tables* in either direction: a row
+    inserted into a table queues a check on its outgoing FKs, and a row deleted from it
+    queues one on the FKs that reference it.  Dropping a FK constraint also alters the
+    table it references, so *dropped_fk_columns* lists the ``(table, column)`` pairs
+    whose FK constraints the DDL may drop; Django drops them whenever it alters a FK
+    field, renames included.
+
+    Checks on other tables stay deferred, so a branch merge can still insert rows ahead
+    of the objects they reference while it changes an unrelated type.  Constraints go
+    back to deferred once *schema_editor* has run its deferred SQL, as Django's own
+    ``check_constraints()`` does.
+
+    ``SET CONSTRAINTS ALL DEFERRED`` restores the default only because every deferrable
+    constraint in NetBox and this plugin (Django's FKs, the through tables' target FKs)
+    is ``INITIALLY DEFERRED``.  One declared ``DEFERRABLE INITIALLY IMMEDIATE`` would
+    stay deferred for the rest of the transaction.  It doesn't name the constraints
+    because the DDL may drop some of them.
+
+    With *before_first_statement*, the checks wait until *schema_editor* executes its
+    first statement, so a change that turns out to need no DDL doesn't run them.
+    """
+    if before_first_statement:
+        execute = schema_editor.execute
+
+        def flush_then_execute(*args, **kwargs):
+            del schema_editor.execute
+            flush_deferred_constraints(schema_editor, tables, dropped_fk_columns)
+            return execute(*args, **kwargs)
+
+        schema_editor.execute = flush_then_execute
+        return
+    sql = _pending_constraints_sql(schema_editor.connection, tables, dropped_fk_columns)
+    if sql is None:
+        return
+    # No params, so a % in a constraint name isn't taken for a placeholder.
+    schema_editor.execute(sql, params=None)
+    if _DEFER_CONSTRAINTS_SQL not in schema_editor.deferred_sql:
+        schema_editor.deferred_sql.append(_DEFER_CONSTRAINTS_SQL)
+
+
+@contextmanager
+def deferred_constraints_flushed(connection, tables, dropped_fk_columns=()):
+    """
+    Like ``flush_deferred_constraints()``, for DDL that runs in a savepoint and is
+    rolled back, such as a probe.  Enter it outside the code that interprets the
+    probe's IntegrityError, so a pending violation raises as itself rather than as
+    the probe's failure.  Does nothing outside a transaction, where no checks can be
+    pending and PostgreSQL ignores SET CONSTRAINTS with a warning.
+    """
+    sql = None
+    if connection.in_atomic_block:
+        sql = _pending_constraints_sql(connection, tables, dropped_fk_columns)
+    if sql is None:
+        yield
+        return
+    with connection.cursor() as cursor:
+        cursor.execute(sql)
+    try:
+        yield
+    finally:
+        # A probe signals success by raising; the outer transaction is still usable
+        # unless the error escaped the probe's savepoint.
+        if not connection.needs_rollback:
+            with connection.cursor() as cursor:
+                cursor.execute(_DEFER_CONSTRAINTS_SQL)
 
 
 def build_map_url(latitude, longitude):
