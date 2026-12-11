@@ -396,10 +396,53 @@ class DeferredConstraintsAfterSchemaChangeTestCase(TransactionCleanupMixin, Cust
             field_schema_ids=[self.src.fields.get(name='name').schema_id, note.schema_id],
         )
         with self.assertRaises(IntegrityError), transaction.atomic():
-            self._link_to_missing_target(self.links)
+            # The probe alters this type's table, so a pending check on it runs first.
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    f'INSERT INTO "{self.src.get_database_table_name()}" (name, owner_id) VALUES (%s, %s)',
+                    ['orphan', 999999],
+                )
             constraint.full_clean()
 
     def test_probe_flush_skipped_outside_transaction(self):
-        with CaptureQueriesContext(connection) as queries, deferred_constraints_flushed(connection):
+        table = self.src.get_database_table_name()
+        with CaptureQueriesContext(connection) as queries, deferred_constraints_flushed(connection, [table]):
             pass
         self.assertEqual(len(queries), 0)
+
+    def _other_type(self):
+        other = self.create_custom_object_type(name='dcother', slug='dc-other')
+        self.create_custom_object_type_field(other, name='name', type='text', primary=True)
+        return other
+
+    def test_unrelated_field_rename_leaves_pending_checks_alone(self):
+        """A rename on another type doesn't run checks pending on this one."""
+        other = self._other_type()
+        note = self.create_custom_object_type_field(other, name='note', type='text')
+        with transaction.atomic():
+            self._link_to_missing_target(self.links)
+            self._set(note, name='remark')
+            self._create_target()
+        self.assertEqual(self._linked_ids('links'), [1000])
+
+    def test_unrelated_field_add_and_delete_leave_pending_checks_alone(self):
+        other = self._other_type()
+        with transaction.atomic():
+            self._link_to_missing_target(self.links)
+            note = self.create_custom_object_type_field(other, name='note', type='text')
+            CustomObjectTypeField.objects.get(pk=note.pk).delete()
+            self._create_target()
+        self.assertEqual(self._linked_ids('links'), [1000])
+
+    def test_object_field_rename_runs_checks_on_its_target(self):
+        """Renaming an Object field drops its FK constraint, which alters the target's
+        table, so checks pending on the target run first."""
+        other = self._other_type()
+        ref = self.create_custom_object_type_field(
+            other, name='ref', type='object', related_object_type=self.src.object_type
+        )
+        owner = Owner.objects.create(name='dc owner')
+        with transaction.atomic():
+            self.src.get_model().objects.create(name='owned', owner=owner)
+            self._set(ref, name='reference')
+        self.assertIn('reference', [f.name for f in other.fields.all()])

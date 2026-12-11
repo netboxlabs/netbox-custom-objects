@@ -1025,7 +1025,7 @@ def _schema_add_field(fi, model, schema_editor, schema_conn):
         return mf
 
     # Pending deferred FK checks (e.g. owner_id from OwnerMixin) would block ADD COLUMN.
-    flush_deferred_constraints(schema_editor)
+    flush_deferred_constraints(schema_editor, [model._meta.db_table])
     schema_editor.add_field(model, mf)
     if fi.type == CustomFieldTypeChoices.TYPE_MULTIOBJECT:
         ft.create_m2m_table(fi, model, fi.name, schema_conn=schema_conn, field=mf)
@@ -1069,7 +1069,11 @@ def _schema_remove_field(fi, model, schema_editor, schema_conn=None, existing_ta
         return
 
     # Pending deferred FK checks would block ALTER TABLE ... DROP COLUMN.
-    flush_deferred_constraints(schema_editor)
+    flush_deferred_constraints(
+        schema_editor,
+        [model._meta.db_table],
+        _object_fk_columns(model, fi.name, fi.type, fi.is_polymorphic),
+    )
     if _object_field_target_missing(fi):
         # E.g. a branch syncing the target type's deletion from main: the field's model field
         # can't be built, so drop its column by name.  Its FK constraint and index go with it.
@@ -1080,6 +1084,17 @@ def _schema_remove_field(fi, model, schema_editor, schema_conn=None, existing_ta
         return
     mf = bind_for_ddl(_primary_model_field(fi), model, fi.name)
     schema_editor.remove_field(model, mf)
+
+
+def _object_fk_columns(model, name, field_type, is_polymorphic):
+    """
+    ``(table, column)`` of the FK constraint behind an Object field, for
+    ``flush_deferred_constraints()``: altering or removing the field drops that
+    constraint, which alters the table it references too.  Empty for other fields.
+    """
+    if field_type != CustomFieldTypeChoices.TYPE_OBJECT or is_polymorphic:
+        return []
+    return [(model._meta.db_table, f'{name}_id')]
 
 
 def _object_field_target_missing(fi):
@@ -3411,7 +3426,7 @@ class CustomObjectType(NetBoxModel):
         # Pending deferred FK checks would block the ALTER TABLE.  In production this
         # runs after commit with none pending, but it can also run mid-transaction.
         with (
-            deferred_constraints_flushed(schema_conn),
+            deferred_constraints_flushed(schema_conn, [table_name], [(table_name, column_name)]),
             transaction.atomic(using=schema_conn.alias),
             schema_conn.cursor() as cursor,
         ):
@@ -3709,7 +3724,14 @@ class CustomObjectType(NetBoxModel):
 
         with schema_conn.schema_editor() as schema_editor:
             # Pending deferred FK checks would block the DROP TABLEs below.
-            flush_deferred_constraints(schema_editor)
+            flush_deferred_constraints(
+                schema_editor,
+                [
+                    model._meta.db_table,
+                    *(through._meta.db_table for through in getattr(model, '_through_models', [])),
+                    *(field.remote_field.through._meta.db_table for field in model._meta.local_many_to_many),
+                ],
+            )
             # Drop through tables before the main table (FKs).  Existence checks
             # use schema_conn so they target the active branch's schema.
             for through_model in getattr(model, '_through_models', []):
@@ -4630,7 +4652,11 @@ class CustomObjectTypeField(CloningMixin, ExportTemplatesMixin, ChangeLoggedMode
             # here would either probe main's table from a branch context or
             # fail outright if the table only exists in the branch schema.
             probe_conn = _get_schema_connection()
-            with deferred_constraints_flushed(probe_conn):
+            with deferred_constraints_flushed(
+                probe_conn,
+                [model._meta.db_table],
+                _object_fk_columns(model, self._original_name, self.original.type, self.original.is_polymorphic),
+            ):
                 try:
                     with transaction.atomic(using=probe_conn.alias), probe_conn.schema_editor() as test_schema_editor:
                         test_schema_editor.alter_field(model, old_field, model_field)
@@ -5333,7 +5359,16 @@ class CustomObjectTypeField(CloningMixin, ExportTemplatesMixin, ChangeLoggedMode
             with schema_conn.schema_editor() as schema_editor:
                 # Pending deferred FK checks would block the ALTER TABLE below.  An
                 # edit that changes nothing in the database (e.g. a label) skips them.
-                flush_deferred_constraints(schema_editor, before_first_statement=not self._state.adding)
+                flush_deferred_constraints(
+                    schema_editor,
+                    [model._meta.db_table],
+                    ()
+                    if self._state.adding
+                    else _object_fk_columns(
+                        model, self._original_name, self._original_type, self._original_is_polymorphic
+                    ),
+                    before_first_statement=not self._state.adding,
+                )
                 if self._state.adding:
                     if self.type == CustomObjectFieldTypeChoices.TYPE_COORDINATES:
                         # Coordinates expand into two concrete columns (latitude/longitude).
@@ -5579,7 +5614,14 @@ class CustomObjectTypeField(CloningMixin, ExportTemplatesMixin, ChangeLoggedMode
         with schema_conn.schema_editor() as schema_editor:
             # Pending deferred FK checks (e.g. from a row deletion on the branching
             # revert path) would block any ALTER TABLE or DROP TABLE below.
-            flush_deferred_constraints(schema_editor)
+            flush_deferred_constraints(
+                schema_editor,
+                [
+                    model._meta.db_table,
+                    *([self.through_table_name] if self.type == CustomFieldTypeChoices.TYPE_MULTIOBJECT else []),
+                ],
+                _object_fk_columns(model, self.name, self.type, self.is_polymorphic),
+            )
             if self.type == CustomObjectFieldTypeChoices.TYPE_COORDINATES:
                 # Drop both backing columns (latitude/longitude).
                 for column_name, model_field in field_type.get_model_field(self).items():
@@ -6199,7 +6241,7 @@ class CustomObjectTypeConstraint(ChangeLoggedModel):
             raise ValidationError(_('A field this constraint uses no longer exists.'))
         # Route through the branch's connection so the probe runs in the active schema.
         probe_conn = _get_schema_connection()
-        with deferred_constraints_flushed(probe_conn):
+        with deferred_constraints_flushed(probe_conn, [model._meta.db_table]):
             try:
                 with transaction.atomic(using=probe_conn.alias), probe_conn.schema_editor() as schema_editor:
                     _drop_db_constraint(schema_editor, model, constraint.name)
@@ -6263,7 +6305,7 @@ class CustomObjectTypeConstraint(ChangeLoggedModel):
 
         with transaction.atomic(using=schema_conn.alias):
             with schema_conn.schema_editor() as schema_editor:
-                flush_deferred_constraints(schema_editor)
+                flush_deferred_constraints(schema_editor, [model._meta.db_table])
                 if previous and previous != (self.name, self.type):
                     _drop_db_constraint(schema_editor, model, self.get_db_name(self.custom_object_type_id, *previous))
                 # Drop and re-create, so a replayed save (branch merge) is idempotent.
@@ -6283,7 +6325,7 @@ class CustomObjectTypeConstraint(ChangeLoggedModel):
         model = self.custom_object_type.get_model()
         with transaction.atomic(using=schema_conn.alias):
             with schema_conn.schema_editor() as schema_editor:
-                flush_deferred_constraints(schema_editor)
+                flush_deferred_constraints(schema_editor, [model._meta.db_table])
                 _drop_db_constraint(schema_editor, model, self.db_name)
             self.custom_object_type.clear_model_cache(self.custom_object_type_id)
             self.custom_object_type.snapshot()

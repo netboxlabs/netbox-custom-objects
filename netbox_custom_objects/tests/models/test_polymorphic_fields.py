@@ -256,10 +256,10 @@ class ReferencedObjectDeletionTestCase(CustomObjectsTestCase, TestCase):
         table (custom_objects_<id>), not the referencing through-table.  A
         subsequent ALTER TABLE on that same table then fails with:
             "cannot ALTER TABLE … because it has pending trigger events"
-        unless SET CONSTRAINTS ALL IMMEDIATE is issued first to flush the queue.
+        unless the constraint is set IMMEDIATE first to flush the queue.
 
-        The fix in remove_polymorphic_object_columns() issues SET CONSTRAINTS ALL
-        IMMEDIATE before the first ALTER TABLE, firing the deferred check against
+        The fix in remove_polymorphic_object_columns() sets the table's deferrable
+        constraints IMMEDIATE before the first ALTER TABLE, firing the deferred check against
         the through-table.  If the through-table rows were already deleted (as the
         branching revert path does before removing the COT instance), the check
         finds no FK violation and clears the pending event, allowing the ALTER
@@ -287,7 +287,7 @@ class ReferencedObjectDeletionTestCase(CustomObjectsTestCase, TestCase):
             # Step 3: remove the polymorphic OBJECT field columns.  Without the
             # fix, the ALTER TABLE inside remove_polymorphic_object_columns()
             # fails with "cannot ALTER TABLE … because it has pending trigger
-            # events".  The fix calls SET CONSTRAINTS ALL IMMEDIATE first, which
+            # events".  The fix sets the table's constraints IMMEDIATE first, which
             # fires the deferred check (no FK violation since step 1 already
             # deleted the through-table row) and clears the pending event.
             with connection.schema_editor() as editor:

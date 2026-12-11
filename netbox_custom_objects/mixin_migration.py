@@ -161,7 +161,7 @@ def heal_unmasked_fields(cot, model, schema_conn):
 
     with schema_conn.schema_editor() as schema_editor:
         # Pending deferred FK checks would block ADD COLUMN.
-        flush_deferred_constraints(schema_editor)
+        flush_deferred_constraints(schema_editor, [model._meta.db_table])
         for field in missing:
             schema_editor.add_field(model, field)
 
@@ -254,7 +254,7 @@ def heal_cot(cot, verbosity=1, dry_run=False, using=DEFAULT_DB_ALIAS):
         try:
             with connections[using].schema_editor() as editor:
                 # Pending deferred FK checks would block ADD COLUMN.
-                flush_deferred_constraints(editor)
+                flush_deferred_constraints(editor, [model._meta.db_table])
                 editor.add_field(model, field)
             added.append(col_name)
             if verbosity >= 1:

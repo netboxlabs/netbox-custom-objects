@@ -1344,7 +1344,7 @@ class ObjectFieldType(FieldType):
         # Pending deferred FK checks (e.g. from a row deletion on the revert path)
         # would block the ALTER TABLE.  CustomObjectTypeField.delete() also does
         # this, but it's kept here so this method is self-contained.
-        flush_deferred_constraints(schema_editor)
+        flush_deferred_constraints(schema_editor, [model._meta.db_table])
         try:
             oid_field = model._meta.get_field(oid_field_name)
             schema_editor.remove_field(model, oid_field)
