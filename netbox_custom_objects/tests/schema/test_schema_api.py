@@ -215,6 +215,42 @@ class SchemaPreviewTestCase(_SchemaAPIBase):
         )
         self.assertEqual(resp.status_code, status.HTTP_400_BAD_REQUEST)
 
+    def test_preview_model_slugs(self):
+        """Any slug the model accepts round-trips through export and preview."""
+        for i, slug in enumerate(('country_products', 'Country-Products', 'x' * 100)):
+            with self.subTest(slug=slug):
+                cot = self.create_custom_object_type(name=f'slug_type_{i}', slug=slug)
+                resp = self.client.post(
+                    self.preview_url,
+                    data={'schema_version': '1', 'types': [export_cot(cot)]},
+                    format='json',
+                )
+                self.assertEqual(resp.status_code, status.HTTP_200_OK, resp.data)
+                self.assertFalse(resp.data['diffs'][0]['has_changes'])
+
+    def test_preview_reference_to_mixed_case_slug(self):
+        target = self.create_custom_object_type(name='mixed_case_target', slug='Mixed-Case_Target')
+        source = self.create_custom_object_type(name='mixed_case_source', slug='mixed-case-source')
+        self.create_custom_object_type_field(
+            source, name='target', type='object', related_object_type=target.object_type
+        )
+        type_def = export_cot(source)
+        self.assertEqual(type_def['fields'][0]['related_object_type'], 'custom-objects/Mixed-Case_Target')
+        resp = self.client.post(self.preview_url, data={'schema_version': '1', 'types': [type_def]}, format='json')
+        self.assertEqual(resp.status_code, status.HTTP_200_OK, resp.data)
+        self.assertFalse(resp.data['diffs'][0]['has_changes'])
+
+    def test_preview_invalid_slug_returns_400(self):
+        for slug in ('country.products', 'x' * 101):
+            with self.subTest(slug=slug):
+                resp = self.client.post(
+                    self.preview_url,
+                    data={'schema_version': '1', 'types': [{'name': 'bad_slug', 'slug': slug}]},
+                    format='json',
+                )
+                self.assertEqual(resp.status_code, status.HTTP_400_BAD_REQUEST)
+                self.assertEqual(resp.data['schema_errors'][0]['path'], ['types', '0', 'slug'])
+
     def test_preview_destructive_change_does_not_raise_error(self):
         """Preview reports has_destructive_changes=True but does NOT raise 409."""
         schema_id = self.field.schema_id
@@ -285,6 +321,16 @@ class SchemaApplyTestCase(_SchemaAPIBase):
         )
         self.assertEqual(resp.status_code, status.HTTP_200_OK)
         self.assertTrue(resp.data['applied'])
+
+    def test_apply_new_cot_with_underscore_slug(self):
+        schema_doc = {
+            'schema_version': '1',
+            'types': [{'name': 'country_product', 'slug': 'country_products'}],
+        }
+        resp = self.client.post(self.apply_url, data=self._apply_body(schema_doc), format='json')
+        self.assertEqual(resp.status_code, status.HTTP_200_OK, resp.data)
+        cot = CustomObjectType.objects.get(slug='country_products')
+        self.assertEqual(cot.name, 'country_product')
 
     def test_apply_multi_column_type_change_returns_400(self):
         cot = self.create_custom_object_type(name='applyretype', slug='apply-retype')
