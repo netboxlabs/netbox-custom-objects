@@ -72,24 +72,46 @@ class ObjectFieldFKConstraintTestCase(CustomObjectsTestCase, TestCase):
             field.save()
         self.assertEqual(self._constraints(), [('tenancy_tenant', 'c')])
 
-    def test_rename_keeps_on_delete_action(self):
+    def test_column_alteration_keeps_on_delete_action(self):
+        """Changes which make Django recreate the column's FK keep the field's ON DELETE action."""
+        site = Site.objects.create(name='Default', slug='default')
+        for attr, value in (('name', 'location'), ('unique', True), ('default', site.pk)):
+            with self.subTest(attr=attr):
+                field = self._create_field(ObjectFieldOnDeleteChoices.CASCADE)
+                field = CustomObjectTypeField.objects.get(pk=field.pk)
+                setattr(field, attr, value)
+                with self.captureOnCommitCallbacks(execute=True):
+                    field.save()
+                column = f'{field.name}_id'
+                constraints = self._constraints(column)
+                with connection.cursor() as cursor:
+                    cursor.execute(
+                        """
+                        SELECT c.condeferrable
+                        FROM pg_constraint c
+                        JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = ANY(c.conkey)
+                        WHERE c.contype = 'f' AND c.conrelid = %s::regclass AND a.attname = %s
+                        """,
+                        [self.table, column],
+                    )
+                    deferrable = cursor.fetchall()
+                # Delete before asserting, so a failure doesn't leave the field to clash with the next case
+                field.delete()
+                self.assertEqual(constraints, [('dcim_site', 'c')])
+                self.assertEqual(deferrable, [(False,)])
+
+    def test_unaltered_column_keeps_constraint(self):
+        """A change which leaves the column alone doesn't replace its FK."""
         field = self._create_field(ObjectFieldOnDeleteChoices.CASCADE)
         field = CustomObjectTypeField.objects.get(pk=field.pk)
-        field.name = 'location'
-        with self.captureOnCommitCallbacks(execute=True):
+        field.label = 'Other'
+        with (
+            mock.patch.object(CustomObjectType, '_ensure_field_fk_constraint') as ensure,
+            self.captureOnCommitCallbacks(execute=True),
+        ):
             field.save()
-        self.assertEqual(self._constraints('location_id'), [('dcim_site', 'c')])
-        with connection.cursor() as cursor:
-            cursor.execute(
-                """
-                SELECT c.condeferrable
-                FROM pg_constraint c
-                JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = ANY(c.conkey)
-                WHERE c.contype = 'f' AND c.conrelid = %s::regclass AND a.attname = 'location_id'
-                """,
-                [self.table],
-            )
-            self.assertEqual(cursor.fetchall(), [(False,)])
+        ensure.assert_not_called()
+        self.assertEqual(self._constraints(), [('dcim_site', 'c')])
 
     def test_orphaned_values_dont_block_constraint(self):
         field = self._create_field()

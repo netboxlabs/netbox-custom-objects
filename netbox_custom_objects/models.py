@@ -2228,6 +2228,12 @@ class CustomObjectType(NetBoxModel):
         ObjectFieldOnDeleteChoices.SET_NULL: 'SET NULL',
         ObjectFieldOnDeleteChoices.PROTECT: 'RESTRICT',
     }
+    # pg_constraint.confdeltype of each ON DELETE action above
+    _ON_DELETE_CONFDELTYPE = {
+        'CASCADE': 'c',
+        'SET NULL': 'n',
+        'RESTRICT': 'r',
+    }
     name = models.CharField(
         max_length=100,
         unique=True,
@@ -3342,6 +3348,37 @@ class CustomObjectType(NetBoxModel):
             cursor.execute(
                 f'LOCK TABLE {schema_conn.ops.quote_name(self.get_database_table_name())} IN ACCESS EXCLUSIVE MODE'
             )
+
+    def _field_fk_constraint_current(self, field, using=None):
+        """Return whether *field*'s column has the FK constraint ``_ensure_field_fk_constraint()`` creates.
+
+        Altering the column (e.g. renaming it, or changing its uniqueness or default) makes
+        Django replace the constraint with its own, which is deferrable and has no ON DELETE
+        action. A field which can't have a constraint counts as current.
+        """
+        if field.related_object_type_id is None:
+            return True
+        try:
+            related_table = self._fk_target_table(field.related_object_type)
+        except ValueError:
+            return True
+        on_delete_sql = self._ON_DELETE_SQL.get(
+            field.on_delete_behavior or ObjectFieldOnDeleteChoices.SET_NULL,
+            'SET NULL',
+        )
+        schema_conn = connections[using] if using else _get_schema_connection()
+        with schema_conn.cursor() as cursor:
+            cursor.execute(
+                """
+                SELECT c.confrelid = to_regclass(quote_ident(%s)), c.confdeltype, c.condeferrable
+                FROM pg_constraint c
+                JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = ANY(c.conkey)
+                WHERE c.contype = 'f' AND c.conrelid = to_regclass(quote_ident(%s)) AND a.attname = %s
+                """,
+                [related_table, self.get_database_table_name(), f'{field.name}_id'],
+            )
+            constraints = cursor.fetchall()
+        return constraints == [(True, self._ON_DELETE_CONFDELTYPE[on_delete_sql], False)]
 
     def _ensure_field_fk_constraint(self, field, using=None):
         """Create (or replace) the DB-level FK constraint for *field*, a
@@ -5394,13 +5431,13 @@ class CustomObjectTypeField(CloningMixin, ExportTemplatesMixin, ChangeLoggedMode
                         self._original_type == CustomFieldTypeChoices.TYPE_OBJECT
                         and self.on_delete_behavior != self._original_on_delete_behavior
                     )
-                    # Renaming the column recreates its FK with Django's default (deferrable, NO ACTION).
-                    name_changed = (
-                        self._original_type == CustomFieldTypeChoices.TYPE_OBJECT and self.name != self._original_name
-                    )
-                    should_ensure_fk = (
-                        type_changed_to_object or related_object_changed or on_delete_changed or name_changed
-                    )
+                    should_ensure_fk = type_changed_to_object or related_object_changed or on_delete_changed
+                    if not should_ensure_fk and self._original_type == CustomFieldTypeChoices.TYPE_OBJECT:
+                        # Any change which altered the column above (e.g. its name, uniqueness or
+                        # default) may have replaced the FK with Django's (deferrable, NO ACTION).
+                        should_ensure_fk = not self.custom_object_type._field_fk_constraint_current(
+                            self, using=schema_conn.alias
+                        )
 
             self.custom_object_type.clear_model_cache(self.custom_object_type.id)
 
