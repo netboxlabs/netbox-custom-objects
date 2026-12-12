@@ -17,7 +17,9 @@ import importlib
 
 from django.apps import apps
 from django.db import connection
+from django.db.migrations.loader import MigrationLoader
 from django.test import TestCase
+from django.test.utils import CaptureQueriesContext
 
 from netbox_custom_objects.models import CustomObjectType, CustomObjectTypeField
 
@@ -638,3 +640,124 @@ class WidenIntegerColumnsTestCase(CustomObjectsTestCase, TestCase):
         instance = model.objects.create(name='Test', legacy_count=big_value)
         instance.refresh_from_db()
         self.assertEqual(instance.legacy_count, big_value)
+
+
+# ===========================================================================
+# Migration 0025 — reapply_object_field_on_delete
+# ===========================================================================
+
+_m0025 = _load_migration('0025_reapply_object_field_on_delete')
+
+
+class ReapplyObjectFieldOnDeleteTestCase(CustomObjectsTestCase, TestCase):
+    """The 0025 migration recreates Object field FK constraints that don't match their field."""
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        # The historical models RunPython receives, not the live ones.
+        state = MigrationLoader(connection).project_state(
+            ('netbox_custom_objects', '0025_reapply_object_field_on_delete')
+        )
+        cls.historical_apps = state.apps
+
+    def setUp(self):
+        super().setUp()
+        self.cot = self.create_simple_custom_object_type(name='reapply', slug='reapply')
+        self.table = self.cot.get_database_table_name()
+
+    def _add_field(self, name='site', related_object_type=None, on_delete='cascade'):
+        with self.captureOnCommitCallbacks(execute=True):
+            return self.create_custom_object_type_field(
+                self.cot,
+                name=name,
+                type='object',
+                related_object_type=related_object_type or self.get_site_object_type(),
+                on_delete_behavior=on_delete,
+            )
+
+    def _constraints(self, column='site_id'):
+        """(name, referenced table, confdeltype, deferrable) of each FK constraint on the column."""
+        with connection.cursor() as cursor:
+            cursor.execute(
+                """
+                SELECT c.conname, c.confrelid::regclass::text, c.confdeltype, c.condeferrable
+                FROM pg_constraint c
+                JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = ANY(c.conkey)
+                WHERE c.contype = 'f' AND c.conrelid = %s::regclass AND a.attname = %s
+                ORDER BY c.conname
+                """,
+                [self.table, column],
+            )
+            return cursor.fetchall()
+
+    def _replace_with_django_default(self, column='site_id', ref_table='dcim_site'):
+        """Swap the column's constraint for the one a pre-fix rename left behind."""
+        with connection.cursor() as cursor:
+            for name, *_ in self._constraints(column):
+                cursor.execute(f'ALTER TABLE "{self.table}" DROP CONSTRAINT "{name}"')
+            cursor.execute(
+                f'ALTER TABLE "{self.table}" ADD CONSTRAINT "{self.table}_{column}_old_fk" '
+                f'FOREIGN KEY ("{column}") REFERENCES "{ref_table}" ("id") DEFERRABLE INITIALLY DEFERRED'
+            )
+
+    def _migrate(self):
+        with connection.schema_editor() as schema_editor:
+            _m0025.reapply_object_field_on_delete(self.historical_apps, schema_editor)
+
+    def test_renamed_column_gets_its_on_delete_action_back(self):
+        self._add_field()
+        self._replace_with_django_default()
+        self._migrate()
+        self.assertEqual(self._constraints(), [(f'{self.table}_site_id_fk', 'dcim_site', 'c', False)])
+
+    def test_each_on_delete_behavior(self):
+        for name, behavior in (('a', 'set_null'), ('b', 'protect'), ('c', 'cascade')):
+            self._add_field(name=name, on_delete=behavior)
+            self._replace_with_django_default(column=f'{name}_id')
+        self._migrate()
+        for name, code in (('a', 'n'), ('b', 'r'), ('c', 'c')):
+            self.assertEqual([c[1:] for c in self._constraints(f'{name}_id')], [('dcim_site', code, False)])
+
+    def test_matching_constraint_is_left_alone(self):
+        self._add_field()
+        with connection.cursor() as cursor:
+            cursor.execute('SELECT oid FROM pg_constraint WHERE conname = %s', [f'{self.table}_site_id_fk'])
+            oid = cursor.fetchone()[0]
+        with CaptureQueriesContext(connection) as ctx:
+            self._migrate()
+        self.assertFalse([q['sql'] for q in ctx.captured_queries if 'ALTER TABLE' in q['sql']])
+        with connection.cursor() as cursor:
+            cursor.execute('SELECT oid FROM pg_constraint WHERE conname = %s', [f'{self.table}_site_id_fk'])
+            self.assertEqual(cursor.fetchone()[0], oid)
+
+    def test_missing_constraint_is_created(self):
+        self._add_field(on_delete='protect')
+        with connection.cursor() as cursor:
+            cursor.execute(f'ALTER TABLE "{self.table}" DROP CONSTRAINT "{self.table}_site_id_fk"')
+        self._migrate()
+        self.assertEqual(self._constraints(), [(f'{self.table}_site_id_fk', 'dcim_site', 'r', False)])
+
+    def test_duplicate_constraints_collapse_to_one(self):
+        self._add_field()
+        with connection.cursor() as cursor:
+            cursor.execute(
+                f'ALTER TABLE "{self.table}" ADD CONSTRAINT "{self.table}_site_id_extra" '
+                f'FOREIGN KEY ("site_id") REFERENCES "dcim_site" ("id") ON DELETE CASCADE'
+            )
+        self._migrate()
+        self.assertEqual(self._constraints(), [(f'{self.table}_site_id_fk', 'dcim_site', 'c', False)])
+
+    def test_custom_object_target(self):
+        target = self.create_simple_custom_object_type(name='reapply_target', slug='reapply-target')
+        target_table = target.get_database_table_name()
+        self._add_field(name='peer', related_object_type=target.object_type)
+        self._replace_with_django_default(column='peer_id', ref_table=target_table)
+        self._migrate()
+        self.assertEqual([c[1:] for c in self._constraints('peer_id')], [(target_table, 'c', False)])
+
+    def test_field_without_a_column_is_skipped(self):
+        field = self._add_field()
+        CustomObjectTypeField.objects.filter(pk=field.pk).update(name='ghost')
+        self._migrate()
+        self.assertEqual([c[1:] for c in self._constraints()], [('dcim_site', 'c', False)])
