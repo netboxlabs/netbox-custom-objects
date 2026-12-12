@@ -126,7 +126,7 @@ def reapply_object_field_on_delete(apps, schema_editor):
 
 class Migration(migrations.Migration):
     dependencies = [
-        ('netbox_custom_objects', '0023_merge_20261026_1850'),
+        ('netbox_custom_objects', '0024_customobjecttypefield_decimal_validation_bounds'),
     ]
 
     operations = [

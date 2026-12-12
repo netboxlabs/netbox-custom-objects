@@ -643,21 +643,21 @@ class WidenIntegerColumnsTestCase(CustomObjectsTestCase, TestCase):
 
 
 # ===========================================================================
-# Migration 0024 — reapply_object_field_on_delete
+# Migration 0025 — reapply_object_field_on_delete
 # ===========================================================================
 
-_m0024 = _load_migration('0024_reapply_object_field_on_delete')
+_m0025 = _load_migration('0025_reapply_object_field_on_delete')
 
 
 class ReapplyObjectFieldOnDeleteTestCase(CustomObjectsTestCase, TestCase):
-    """The 0024 migration recreates Object field FK constraints that don't match their field."""
+    """The 0025 migration recreates Object field FK constraints that don't match their field."""
 
     @classmethod
     def setUpClass(cls):
         super().setUpClass()
         # The historical models RunPython receives, not the live ones.
         state = MigrationLoader(connection).project_state(
-            ('netbox_custom_objects', '0024_reapply_object_field_on_delete')
+            ('netbox_custom_objects', '0025_reapply_object_field_on_delete')
         )
         cls.historical_apps = state.apps
 
@@ -703,7 +703,7 @@ class ReapplyObjectFieldOnDeleteTestCase(CustomObjectsTestCase, TestCase):
 
     def _migrate(self):
         with connection.schema_editor() as schema_editor:
-            _m0024.reapply_object_field_on_delete(self.historical_apps, schema_editor)
+            _m0025.reapply_object_field_on_delete(self.historical_apps, schema_editor)
 
     def test_renamed_column_gets_its_on_delete_action_back(self):
         self._add_field()
