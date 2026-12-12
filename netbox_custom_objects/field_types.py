@@ -47,6 +47,8 @@ from netbox_custom_objects.choices import (
 )
 from netbox_custom_objects.constants import (
     APP_LABEL,
+    ARRAY_DECIMAL_MAX_DIGITS,
+    ARRAY_DECIMAL_PLACES,
     CHOICE_VALUE_MAX_LENGTH,
     DECIMAL_MAX_DIGITS,
     DECIMAL_PLACES,
@@ -54,7 +56,12 @@ from netbox_custom_objects.constants import (
     URL_TITLE_MAX_LENGTH,
 )
 from netbox_custom_objects.model_fields import LaxURLModelField
-from netbox_custom_objects.utilities import extract_cot_id_from_model_name, generate_model
+from netbox_custom_objects.utilities import (
+    extract_cot_id_from_model_name,
+    flush_deferred_constraints,
+    generate_model,
+    normalize_bound,
+)
 from utilities.fields import ColorField
 from utilities.forms.fields import (
     CSVChoiceField,
@@ -546,6 +553,11 @@ class LongTextFieldType(FieldType):
         return render_markdown(value)
 
 
+def int_bound(value):
+    """An integer field's validation bound, stored as a decimal, as an int."""
+    return None if value is None else int(value)
+
+
 class IntegerFieldType(FieldType):
     graphql_annotation = int
 
@@ -555,9 +567,9 @@ class IntegerFieldType(FieldType):
         field_kwargs.update({'default': field.default, 'unique': field.unique})
         validators = []
         if field.validation_minimum is not None:
-            validators.append(MinValueValidator(field.validation_minimum))
+            validators.append(MinValueValidator(int_bound(field.validation_minimum)))
         if field.validation_maximum is not None:
-            validators.append(MaxValueValidator(field.validation_maximum))
+            validators.append(MaxValueValidator(int_bound(field.validation_maximum)))
         if validators:
             field_kwargs['validators'] = validators
         return models.BigIntegerField(null=True, blank=not field.required, **field_kwargs)
@@ -566,8 +578,8 @@ class IntegerFieldType(FieldType):
         return drf_serializers.IntegerField(
             required=field.required,
             allow_null=not field.required,
-            min_value=field.validation_minimum,
-            max_value=field.validation_maximum,
+            min_value=int_bound(field.validation_minimum),
+            max_value=int_bound(field.validation_maximum),
         )
 
     def get_filterform_field(self, field, **kwargs):
@@ -580,8 +592,8 @@ class IntegerFieldType(FieldType):
         return forms.IntegerField(
             required=field.required,
             initial=field.default,
-            min_value=field.validation_minimum,
-            max_value=field.validation_maximum,
+            min_value=int_bound(field.validation_minimum),
+            max_value=int_bound(field.validation_maximum),
         )
 
 
@@ -593,9 +605,9 @@ class DecimalFieldType(FieldType):
         field_kwargs.update({'default': field.default, 'unique': field.unique})
         validators = []
         if field.validation_minimum is not None:
-            validators.append(MinValueValidator(field.validation_minimum))
+            validators.append(MinValueValidator(normalize_bound(field.validation_minimum)))
         if field.validation_maximum is not None:
-            validators.append(MaxValueValidator(field.validation_maximum))
+            validators.append(MaxValueValidator(normalize_bound(field.validation_maximum)))
         if validators:
             field_kwargs['validators'] = validators
         return models.DecimalField(
@@ -612,8 +624,8 @@ class DecimalFieldType(FieldType):
             decimal_places=DECIMAL_PLACES,
             required=field.required,
             allow_null=not field.required,
-            min_value=field.validation_minimum,
-            max_value=field.validation_maximum,
+            min_value=normalize_bound(field.validation_minimum),
+            max_value=normalize_bound(field.validation_maximum),
         )
 
     def get_form_field(self, field, **kwargs):
@@ -622,16 +634,16 @@ class DecimalFieldType(FieldType):
             initial=field.default,
             max_digits=DECIMAL_MAX_DIGITS,
             decimal_places=DECIMAL_PLACES,
-            min_value=field.validation_minimum,
-            max_value=field.validation_maximum,
+            min_value=normalize_bound(field.validation_minimum),
+            max_value=normalize_bound(field.validation_maximum),
         )
 
     def get_filterform_field(self, field, **kwargs):
         return forms.DecimalField(
             label=field,
             required=False,
-            min_value=field.validation_minimum,
-            max_value=field.validation_maximum,
+            min_value=normalize_bound(field.validation_minimum),
+            max_value=normalize_bound(field.validation_maximum),
         )
 
 
@@ -1337,12 +1349,10 @@ class ObjectFieldType(FieldType):
         ct_field_name = f'{field_instance.name}_content_type'
         oid_field_name = f'{field_instance.name}_object_id'
 
-        # Flush deferred FK trigger events before ALTER TABLE; PostgreSQL rejects
-        # column removal with "pending trigger events" when a row deletion (from
-        # the revert path) has queued events on a DEFERRABLE FK column.
-        # Also called by CustomObjectTypeField.delete() for the full removal block,
-        # but kept here so this method is self-contained when called directly.
-        schema_editor.execute('SET CONSTRAINTS ALL IMMEDIATE')
+        # Pending deferred FK checks (e.g. from a row deletion on the revert path)
+        # would block the ALTER TABLE.  CustomObjectTypeField.delete() also does
+        # this, but it's kept here so this method is self-contained.
+        flush_deferred_constraints(schema_editor, [model._meta.db_table])
         try:
             oid_field = model._meta.get_field(oid_field_name)
             schema_editor.remove_field(model, oid_field)
@@ -1704,10 +1714,8 @@ class MultiObjectFieldType(FieldType):
                 # The real DB-level FK is added separately in create_m2m_table
                 # as DEFERRABLE INITIALLY DEFERRED so iterative branch merges
                 # (time-ordered) can insert through rows before the target CO
-                # exists.  An earlier SET CONSTRAINTS ALL IMMEDIATE in the same
-                # transaction *does* cover a constraint created afterwards, so
-                # create_m2m_table re-defers it by name; db_constraint=False
-                # prevents Django from creating a non-deferrable FK here.
+                # exists.  db_constraint=False keeps Django from creating its own
+                # FK here, which it would switch to IMMEDIATE on creation.
                 db_constraint=False,
             ),
         }
@@ -2026,20 +2034,10 @@ class MultiObjectFieldType(FieldType):
                 # to main's table, and the branch needs its own.
                 if not _table_exists(table_name, connection):
                     schema_editor.create_model(through)
-                    # Add the target FK as DEFERRABLE INITIALLY DEFERRED.
-                    # get_through_model uses db_constraint=False so Django
-                    # doesn't create a non-deferrable FK automatically.
-                    # _schema_add_field calls SET CONSTRAINTS ALL IMMEDIATE
-                    # before invoking create_m2m_table; in PostgreSQL this
-                    # applies to the entire transaction including constraints
-                    # created afterward.  We therefore:
-                    #   1. Add the constraint as DEFERRABLE INITIALLY DEFERRED
-                    #   2. Immediately re-defer it by name so it is DEFERRED
-                    #      for the rest of the merge transaction
-                    # This lets iterative branch merges (time-ordered) insert
-                    # through rows before the referenced target CO exists; the
-                    # FK check is deferred to transaction commit, by which
-                    # point all CO CREATEs have been applied.
+                    # Add the target FK as DEFERRABLE INITIALLY DEFERRED, so
+                    # iterative branch merges (time-ordered) can insert through
+                    # rows before the referenced target CO exists; the check runs
+                    # at commit, by which point all CO CREATEs have been applied.
                     to_table = to_model._meta.db_table
                     to_pk = to_model._meta.pk.column
                     digest = hashlib.sha1(table_name.encode()).hexdigest()[:8]
@@ -2052,11 +2050,6 @@ class MultiObjectFieldType(FieldType):
                             con=connection.ops.quote_name(fk_conname),
                             ref=connection.ops.quote_name(to_table),
                             pk=connection.ops.quote_name(to_pk),
-                        )
-                    )
-                    cursor.execute(
-                        'SET CONSTRAINTS {} DEFERRED'.format(
-                            connection.ops.quote_name(fk_conname),
                         )
                     )
 
@@ -3203,16 +3196,19 @@ class ArrayFieldType(FieldType):
         element_type = field.array_element_type
         validators = []
         if field_validators and element_type in (ArrayElementTypeChoices.INTEGER, ArrayElementTypeChoices.DECIMAL):
+            to_bound = int_bound if element_type == ArrayElementTypeChoices.INTEGER else normalize_bound
             if field.validation_minimum is not None:
-                validators.append(MinValueValidator(field.validation_minimum))
+                validators.append(MinValueValidator(to_bound(field.validation_minimum)))
             if field.validation_maximum is not None:
-                validators.append(MaxValueValidator(field.validation_maximum))
+                validators.append(MaxValueValidator(to_bound(field.validation_maximum)))
         elif field_validators and element_type == ArrayElementTypeChoices.TEXT and field.validation_regex:
             validators.append(RegexValidator(field.validation_regex))
         if element_type == ArrayElementTypeChoices.INTEGER:
             return models.BigIntegerField(validators=validators)
         if element_type == ArrayElementTypeChoices.DECIMAL:
-            return models.DecimalField(max_digits=8, decimal_places=2, validators=validators)
+            return models.DecimalField(
+                max_digits=ARRAY_DECIMAL_MAX_DIGITS, decimal_places=ARRAY_DECIMAL_PLACES, validators=validators
+            )
         if element_type == ArrayElementTypeChoices.BOOLEAN:
             return models.BooleanField()
         if element_type == ArrayElementTypeChoices.DATE:
@@ -3252,13 +3248,15 @@ class ArrayFieldType(FieldType):
     def _element_serializer_field(field):
         element_type = field.array_element_type
         if element_type == ArrayElementTypeChoices.INTEGER:
-            return drf_serializers.IntegerField(min_value=field.validation_minimum, max_value=field.validation_maximum)
+            return drf_serializers.IntegerField(
+                min_value=int_bound(field.validation_minimum), max_value=int_bound(field.validation_maximum)
+            )
         if element_type == ArrayElementTypeChoices.DECIMAL:
             return drf_serializers.DecimalField(
-                max_digits=8,
-                decimal_places=2,
-                min_value=field.validation_minimum,
-                max_value=field.validation_maximum,
+                max_digits=ARRAY_DECIMAL_MAX_DIGITS,
+                decimal_places=ARRAY_DECIMAL_PLACES,
+                min_value=normalize_bound(field.validation_minimum),
+                max_value=normalize_bound(field.validation_maximum),
             )
         if element_type == ArrayElementTypeChoices.BOOLEAN:
             return drf_serializers.BooleanField()

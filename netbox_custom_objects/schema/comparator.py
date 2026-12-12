@@ -65,6 +65,8 @@ from netbox_custom_objects.schema.format import (
     FIELD_DEFAULTS,
     FIELD_TYPE_ATTRS,
     SCHEMA_TYPE_TO_CHOICES,
+    bound_from_document,
+    bound_to_document,
     field_attr_default,
     normalize_field_attr,
 )
@@ -237,17 +239,13 @@ def _compare_field_attrs(db_field, schema_field: dict, cot_slug_cache: dict, war
         if dv != sv:
             changes['validation_regex'] = (dv, sv)
 
-    if 'validation_minimum' in type_specific:
-        dv = db_field.validation_minimum
-        sv = schema_field.get('validation_minimum')
-        if dv != sv:
-            changes['validation_minimum'] = (dv, sv)
-
-    if 'validation_maximum' in type_specific:
-        dv = db_field.validation_maximum
-        sv = schema_field.get('validation_maximum')
-        if dv != sv:
-            changes['validation_maximum'] = (dv, sv)
+    for attr in ('validation_minimum', 'validation_maximum'):
+        if attr in type_specific:
+            # Compare as stored, so 0.5 in the document matches Decimal('0.5000').
+            dv = getattr(db_field, attr)
+            sv = schema_field.get(attr)
+            if dv != bound_from_document(sv):
+                changes[attr] = (bound_to_document(dv), sv)
 
     for attr in ('array_element_type', 'array_tuple_size', 'array_min_length', 'array_max_length'):
         if attr in type_specific:

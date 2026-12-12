@@ -168,8 +168,8 @@ Field types: `integer`, `decimal`
 
 | Attribute | Description |
 |-----------|-------------|
-| `validation_minimum` | Minimum allowed value. |
-| `validation_maximum` | Maximum allowed value. |
+| `validation_minimum` | Minimum allowed value. A `decimal` field's may have up to 4 decimal places; an `integer` field's must be a whole number. |
+| `validation_maximum` | Maximum allowed value. A `decimal` field's may have up to 4 decimal places; an `integer` field's must be a whole number. |
 
 ### Array Fields
 
@@ -193,7 +193,7 @@ Field type: `array`
 | `array_tuple_size` | Store a list of tuples of this many values (at least 2); `null` for a list of single values. Cannot be changed after creation. |
 | `array_min_length`, `array_max_length` | Minimum and maximum number of items (at least 1 when set). |
 | `validation_regex` | For `text` elements: a regular expression every value must match. |
-| `validation_minimum`, `validation_maximum` | For `integer` and `decimal` elements: the allowed range of every value. |
+| `validation_minimum`, `validation_maximum` | For `integer` and `decimal` elements: the allowed range of every value. Limits for `integer` elements must be whole numbers, and for `decimal` elements may have up to 2 decimal places. |
 
 An object's value is a JSON list, e.g. `"waypoints": [[0, 0, 0], [10, 0, 5]]`.
 
@@ -356,13 +356,13 @@ For `select` fields, pass the choice's value; for `multiselect` fields, a list o
 }
 ```
 
-`content_type_id` may be used in place of `app_label` + `model`, and `id` may be used in place of `object_id`.
+Content types can be specified using `content_type_id`, `app_label` and `model`, or `_content_type` (`app_label.model`), in that order of precedence. Use `object_id` or `id` to identify the referenced object, with `object_id` taking precedence.
 
 The response includes the created object with its assigned ID and standard metadata. Values are read back in a richer form than they are written:
 
 - `select` values are returned as `{"value": ..., "label": ...}`, and `multiselect` values as a list of them.
 - `object` and `multiobject` values are returned as brief representations of the referenced objects.
-- Polymorphic values are returned as `{"_content_type": "<app_label>.<model>", "id": ..., "display": ...}`. To write one back, replace `_content_type` with `app_label` and `model`, or with `content_type_id`.
+- Polymorphic values are returned as `{"_content_type": "<app_label>.<model>", "id": ..., "display": ...}` and can be written back unchanged. The `display` value is ignored on write.
 
 ```json
 {

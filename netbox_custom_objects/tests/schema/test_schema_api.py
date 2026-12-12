@@ -13,6 +13,8 @@ Covers:
 - YAML request/response support
 """
 
+import json
+from decimal import Decimal
 from unittest import mock
 
 import yaml
@@ -213,6 +215,42 @@ class SchemaPreviewTestCase(_SchemaAPIBase):
         )
         self.assertEqual(resp.status_code, status.HTTP_400_BAD_REQUEST)
 
+    def test_preview_model_slugs(self):
+        """Any slug the model accepts round-trips through export and preview."""
+        for i, slug in enumerate(('country_products', 'Country-Products', 'x' * 100)):
+            with self.subTest(slug=slug):
+                cot = self.create_custom_object_type(name=f'slug_type_{i}', slug=slug)
+                resp = self.client.post(
+                    self.preview_url,
+                    data={'schema_version': '1', 'types': [export_cot(cot)]},
+                    format='json',
+                )
+                self.assertEqual(resp.status_code, status.HTTP_200_OK, resp.data)
+                self.assertFalse(resp.data['diffs'][0]['has_changes'])
+
+    def test_preview_reference_to_mixed_case_slug(self):
+        target = self.create_custom_object_type(name='mixed_case_target', slug='Mixed-Case_Target')
+        source = self.create_custom_object_type(name='mixed_case_source', slug='mixed-case-source')
+        self.create_custom_object_type_field(
+            source, name='target', type='object', related_object_type=target.object_type
+        )
+        type_def = export_cot(source)
+        self.assertEqual(type_def['fields'][0]['related_object_type'], 'custom-objects/Mixed-Case_Target')
+        resp = self.client.post(self.preview_url, data={'schema_version': '1', 'types': [type_def]}, format='json')
+        self.assertEqual(resp.status_code, status.HTTP_200_OK, resp.data)
+        self.assertFalse(resp.data['diffs'][0]['has_changes'])
+
+    def test_preview_invalid_slug_returns_400(self):
+        for slug in ('country.products', 'x' * 101):
+            with self.subTest(slug=slug):
+                resp = self.client.post(
+                    self.preview_url,
+                    data={'schema_version': '1', 'types': [{'name': 'bad_slug', 'slug': slug}]},
+                    format='json',
+                )
+                self.assertEqual(resp.status_code, status.HTTP_400_BAD_REQUEST)
+                self.assertEqual(resp.data['schema_errors'][0]['path'], ['types', '0', 'slug'])
+
     def test_preview_destructive_change_does_not_raise_error(self):
         """Preview reports has_destructive_changes=True but does NOT raise 409."""
         schema_id = self.field.schema_id
@@ -283,6 +321,16 @@ class SchemaApplyTestCase(_SchemaAPIBase):
         )
         self.assertEqual(resp.status_code, status.HTTP_200_OK)
         self.assertTrue(resp.data['applied'])
+
+    def test_apply_new_cot_with_underscore_slug(self):
+        schema_doc = {
+            'schema_version': '1',
+            'types': [{'name': 'country_product', 'slug': 'country_products'}],
+        }
+        resp = self.client.post(self.apply_url, data=self._apply_body(schema_doc), format='json')
+        self.assertEqual(resp.status_code, status.HTTP_200_OK, resp.data)
+        cot = CustomObjectType.objects.get(slug='country_products')
+        self.assertEqual(cot.name, 'country_product')
 
     def test_apply_multi_column_type_change_returns_400(self):
         cot = self.create_custom_object_type(name='applyretype', slug='apply-retype')
@@ -505,6 +553,104 @@ class SchemaApplyTestCase(_SchemaAPIBase):
 # ---------------------------------------------------------------------------
 # YAML request/response support
 # ---------------------------------------------------------------------------
+
+
+class SchemaValidationBoundsTestCase(_SchemaAPIBase):
+    """Fractional minimum and maximum values survive apply, and preview then reports no change."""
+
+    def setUp(self):
+        super().setUp()
+        self._grant_apply_permissions()
+
+    def _doc(self, **field):
+        field = {'id': 1, 'name': 'ratio', 'type': 'decimal', **field}
+        return {'schema_version': '1', 'types': [{'name': 'bounds', 'slug': 'bounds', 'fields': [field]}]}
+
+    def test_apply_then_preview_has_no_changes(self):
+        doc = self._doc(validation_minimum=0.1, validation_maximum=400)
+        resp = self.client.post(self.apply_url, data=self._apply_body(doc), format='json')
+        self.assertEqual(resp.status_code, status.HTTP_200_OK, resp.data)
+        field = CustomObjectTypeField.objects.get(custom_object_type__slug='bounds', name='ratio')
+        self.assertEqual((field.validation_minimum, field.validation_maximum), (Decimal('0.1'), Decimal('400')))
+
+        resp = self.client.post(self.preview_url, data=doc, format='json')
+        self.assertEqual(resp.status_code, status.HTTP_200_OK, resp.data)
+        self.assertFalse(resp.data['diffs'][0]['has_changes'])
+
+    def test_export_writes_bounds_as_numbers(self):
+        doc = self._doc(validation_minimum=0.5, validation_maximum=400)
+        self.client.post(self.apply_url, data=self._apply_body(doc), format='json')
+        exported = export_cot(CustomObjectType.objects.get(slug='bounds'))['fields'][0]
+        self.assertEqual((exported['validation_minimum'], exported['validation_maximum']), (0.5, 400))
+        self.assertIs(type(exported['validation_minimum']), float)
+        self.assertIs(type(exported['validation_maximum']), int)
+        self.assertIn('validation_minimum: 0.5\n', yaml.safe_dump(exported))
+
+    def test_apply_too_many_decimal_places_returns_400(self):
+        resp = self.client.post(
+            self.apply_url, data=self._apply_body(self._doc(validation_minimum=0.12345)), format='json'
+        )
+        self.assertEqual(resp.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertFalse(CustomObjectType.objects.filter(slug='bounds').exists())
+
+    def test_apply_fractional_bound_on_integer_array_returns_400(self):
+        doc = self._doc(type='array', array_element_type='integer', validation_minimum=0.5)
+        resp = self.client.post(self.apply_url, data=self._apply_body(doc), format='json')
+        self.assertEqual(resp.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn('whole number', resp.data['detail'])
+
+    def test_apply_changes_existing_bound(self):
+        self.client.post(self.apply_url, data=self._apply_body(self._doc(validation_minimum=0.5)), format='json')
+        doc = self._doc(validation_minimum=0.1, validation_maximum=99.99)
+        resp = self.client.post(self.apply_url, data=self._apply_body(doc), format='json')
+        self.assertEqual(resp.status_code, status.HTTP_200_OK, resp.data)
+        field = CustomObjectTypeField.objects.get(custom_object_type__slug='bounds', name='ratio')
+        self.assertEqual((field.validation_minimum, field.validation_maximum), (Decimal('0.1'), Decimal('99.99')))
+        resp = self.client.post(self.preview_url, data=doc, format='json')
+        self.assertFalse(resp.data['diffs'][0]['has_changes'])
+
+    def test_yaml_non_finite_bound_returns_400(self):
+        for field_type, bound in (('integer', '.inf'), ('decimal', '.nan')):
+            with self.subTest(type=field_type, bound=bound):
+                body = (
+                    'schema:\n'
+                    '  schema_version: "1"\n'
+                    '  types:\n'
+                    '    - name: bounds\n'
+                    '      slug: bounds\n'
+                    '      fields:\n'
+                    f'        - {{id: 1, name: n, type: {field_type}, default: 1, validation_minimum: {bound}}}\n'
+                )
+                resp = self.client.post(self.apply_url, data=body, content_type='application/yaml')
+                self.assertEqual(resp.status_code, status.HTTP_400_BAD_REQUEST, resp.content)
+                self.assertFalse(CustomObjectType.objects.filter(slug='bounds').exists())
+                preview = body.replace('schema:\n', '', 1).replace('\n  ', '\n')[2:]
+                resp = self.client.post(self.preview_url, data=preview, content_type='application/yaml')
+                self.assertEqual(resp.status_code, status.HTTP_400_BAD_REQUEST, resp.content)
+
+    def test_field_api_writes_whole_bounds_as_ints(self):
+        cot = self.create_custom_object_type(name='bounds', slug='bounds')
+        field = self.create_custom_object_type_field(
+            cot, name='cores', type='integer', validation_minimum=1, validation_maximum=128
+        )
+        self._grant(CustomObjectTypeField, ['view'])
+        resp = self.client.get(
+            reverse('plugins-api:netbox_custom_objects-api:customobjecttypefield-detail', args=[field.pk])
+        )
+        self.assertEqual(resp.status_code, status.HTTP_200_OK)
+        data = json.loads(resp.content)
+        self.assertEqual((data['validation_minimum'], data['validation_maximum']), (1, 128))
+        self.assertIs(type(data['validation_minimum']), int)
+
+    def test_field_api_accepts_fractional_bound(self):
+        cot = self.create_custom_object_type(name='bounds', slug='bounds')
+        resp = self.client.post(
+            reverse('plugins-api:netbox_custom_objects-api:customobjecttypefield-list'),
+            data={'custom_object_type': cot.pk, 'name': 'ratio', 'type': 'decimal', 'validation_minimum': 6.25},
+            format='json',
+        )
+        self.assertEqual(resp.status_code, status.HTTP_201_CREATED, resp.data)
+        self.assertEqual(resp.data['validation_minimum'], 6.25)
 
 
 class SchemaYAMLFormatTestCase(_SchemaAPIBase):

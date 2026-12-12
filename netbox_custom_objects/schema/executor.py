@@ -58,6 +58,7 @@ from netbox_custom_objects.schema.format import (
     FIELD_TYPE_ATTRS,
     SCHEMA_FORMAT_VERSION,
     SCHEMA_TYPE_TO_CHOICES,
+    bound_from_document,
 )
 
 logger = logging.getLogger(__name__)
@@ -258,11 +259,9 @@ def _schema_def_to_field_kwargs(schema_def: dict) -> dict:
     if 'validation_regex' in type_specific:
         kwargs['validation_regex'] = schema_def.get('validation_regex', '')
 
-    if 'validation_minimum' in type_specific:
-        kwargs['validation_minimum'] = schema_def.get('validation_minimum')
-
-    if 'validation_maximum' in type_specific:
-        kwargs['validation_maximum'] = schema_def.get('validation_maximum')
+    for attr in ('validation_minimum', 'validation_maximum'):
+        if attr in type_specific:
+            kwargs[attr] = bound_from_document(schema_def.get(attr))
 
     for attr in ('array_element_type', 'array_tuple_size', 'array_min_length', 'array_max_length'):
         if attr in type_specific:
@@ -446,6 +445,8 @@ def _apply_field_alter(cot, fc) -> None:
         elif attr == 'related_object_types':
             # M2M — defer until after save().
             pending_m2m['related_object_types'] = schema_val or []
+        elif attr in ('validation_minimum', 'validation_maximum'):
+            setattr(field, attr, bound_from_document(schema_val))
         else:
             setattr(field, attr, schema_val)
 

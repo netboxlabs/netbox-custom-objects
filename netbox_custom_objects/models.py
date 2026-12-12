@@ -80,9 +80,13 @@ from netbox_custom_objects.choices import (
 )
 from netbox_custom_objects.constants import (
     APP_LABEL,
+    ARRAY_DECIMAL_PLACES,
     CONFIG_CONTEXT_DIMENSION_FIELDS,
     DISPLAY_EXPRESSION_SEARCH_WEIGHT,
     RESERVED_FIELD_NAMES,
+    VALIDATION_BOUND_DECIMAL_PLACES,
+    VALIDATION_BOUND_FRACTIONAL_DIGITS,
+    VALIDATION_BOUND_MAX_DIGITS,
 )
 from netbox_custom_objects.field_types import (
     FIELD_TYPE_CLASS,
@@ -101,7 +105,10 @@ from netbox_custom_objects.utilities import (
     _is_through_model,
     _suppress_clear_cache,
     _through_source,
+    deferred_constraints_flushed,
     extract_cot_id_from_model_name,
+    flush_deferred_constraints,
+    format_bound,
     generate_model,
     is_branching_enabled,
     predicate_field_ref,
@@ -850,6 +857,44 @@ def _apply_deferred_co_field(field_instance):
         _deferred_co_field_data.set(None)
 
 
+def _fill_multiobject_default(field_instance, schema_conn):
+    """Give every existing object of a new multi-object field the field's default.
+
+    A new scalar field's column is filled with its default by ADD COLUMN, as core
+    NetBox fills a new custom field's default into existing objects; this does the
+    same for a multi-object field's through table.  Objects that already have values
+    (e.g. replayed by a branch merge) are left alone, as are default IDs whose objects
+    don't exist.  Like ADD COLUMN, it records no changes.
+    """
+    default = field_instance.default
+    if not isinstance(default, list):
+        return
+    target_ids = [pk for pk in default if isinstance(pk, int) and not isinstance(pk, bool)]
+    if not target_ids:
+        return
+
+    cot = field_instance.custom_object_type
+    q = schema_conn.ops.quote_name
+    through = q(field_instance.through_table_name)
+    source = q(cot.get_database_table_name())
+    target = q(cot._fk_target_table(field_instance.related_object_type))
+    # A custom object table's key is always id; another target model's may not be.
+    target_model = field_instance.related_object_type.model_class()
+    target_pk = q(target_model._meta.pk.column if target_model is not None else 'id')
+    with schema_conn.cursor() as cursor:
+        cursor.execute(
+            f"""
+            INSERT INTO {through} (source_id, target_id)
+            SELECT s.id, t.{target_pk}
+            FROM {source} s CROSS JOIN {target} t
+            WHERE t.{target_pk} = ANY(%s)
+              AND NOT EXISTS (SELECT 1 FROM {through} x WHERE x.source_id = s.id)
+            ORDER BY s.id, t.{target_pk}
+            """,
+            [target_ids],
+        )
+
+
 # Field types whose FieldType.get_model_field() returns a dict of multiple backing
 # columns rather than a single Field (coordinates: latitude/longitude; url: the URL
 # itself plus an optional title). Used to reject type conversion to/from these types
@@ -984,9 +1029,8 @@ def _schema_add_field(fi, model, schema_editor, schema_conn):
         logger.debug('_schema_add_field: %r already exists on %s, skipping', mf.column, model._meta.db_table)
         return mf
 
-    # Flush any pending DEFERRABLE FK trigger events (e.g. owner_id from OwnerMixin)
-    # before ALTER TABLE; PostgreSQL rejects ADD COLUMN when deferred triggers are pending.
-    schema_editor.execute('SET CONSTRAINTS ALL IMMEDIATE')
+    # Pending deferred FK checks (e.g. owner_id from OwnerMixin) would block ADD COLUMN.
+    flush_deferred_constraints(schema_editor, [model._meta.db_table])
     schema_editor.add_field(model, mf)
     if fi.type == CustomFieldTypeChoices.TYPE_MULTIOBJECT:
         ft.create_m2m_table(fi, model, fi.name, schema_conn=schema_conn, field=mf)
@@ -1029,9 +1073,12 @@ def _schema_remove_field(fi, model, schema_editor, schema_conn=None, existing_ta
         # M2M has no column on the parent table — nothing further to remove.
         return
 
-    # Flush any pending DEFERRABLE FK trigger events before ALTER TABLE;
-    # otherwise PostgreSQL raises "pending trigger events" when removing a FK field.
-    schema_editor.execute('SET CONSTRAINTS ALL IMMEDIATE')
+    # Pending deferred FK checks would block ALTER TABLE ... DROP COLUMN.
+    flush_deferred_constraints(
+        schema_editor,
+        [model._meta.db_table],
+        _object_fk_columns(model, fi.name, fi.type, fi.is_polymorphic),
+    )
     if _object_field_target_missing(fi):
         # E.g. a branch syncing the target type's deletion from main: the field's model field
         # can't be built, so drop its column by name.  Its FK constraint and index go with it.
@@ -1042,6 +1089,17 @@ def _schema_remove_field(fi, model, schema_editor, schema_conn=None, existing_ta
         return
     mf = bind_for_ddl(_primary_model_field(fi), model, fi.name)
     schema_editor.remove_field(model, mf)
+
+
+def _object_fk_columns(model, name, field_type, is_polymorphic):
+    """
+    ``(table, column)`` of the FK constraint behind an Object field, for
+    ``flush_deferred_constraints()``: altering or removing the field drops that
+    constraint, which alters the table it references too.  Empty for other fields.
+    """
+    if field_type != CustomFieldTypeChoices.TYPE_OBJECT or is_polymorphic:
+        return []
+    return [(model._meta.db_table, f'{name}_id')]
 
 
 def _object_field_target_missing(fi):
@@ -3407,7 +3465,13 @@ class CustomObjectType(NetBoxModel):
 
         schema_conn = connections[using] if using else _get_schema_connection()
         q = schema_conn.ops.quote_name
-        with transaction.atomic(using=schema_conn.alias), schema_conn.cursor() as cursor:
+        # Pending deferred FK checks would block the ALTER TABLE.  In production this
+        # runs after commit with none pending, but it can also run mid-transaction.
+        with (
+            deferred_constraints_flushed(schema_conn, [table_name], [(table_name, column_name)]),
+            transaction.atomic(using=schema_conn.alias),
+            schema_conn.cursor() as cursor,
+        ):
             # Lock before reading the constraints so concurrent hooks for this table serialise.
             self._lock_database_table(schema_conn)
             # Match by column, not constraint name: RENAME COLUMN keeps the old name.
@@ -3701,6 +3765,15 @@ class CustomObjectType(NetBoxModel):
                 current_request.reset(request_token)
 
         with schema_conn.schema_editor() as schema_editor:
+            # Pending deferred FK checks would block the DROP TABLEs below.
+            flush_deferred_constraints(
+                schema_editor,
+                [
+                    model._meta.db_table,
+                    *(through._meta.db_table for through in getattr(model, '_through_models', [])),
+                    *(field.remote_field.through._meta.db_table for field in model._meta.local_many_to_many),
+                ],
+            )
             # Drop through tables before the main table (FKs).  Existence checks
             # use schema_conn so they target the active branch's schema.
             for through_model in getattr(model, '_through_models', []):
@@ -3726,8 +3799,6 @@ class CustomObjectType(NetBoxModel):
                     cleared.append((through, through._meta.auto_created))
                     through._meta.auto_created = False
             try:
-                # Flush DEFERRABLE FK triggers so PG doesn't reject the DROP.
-                schema_editor.execute('SET CONSTRAINTS ALL IMMEDIATE')
                 schema_editor.delete_model(model)
             finally:
                 for through, original in cleared:
@@ -4059,13 +4130,17 @@ class CustomObjectTypeField(CloningMixin, ExportTemplatesMixin, ChangeLoggedMode
         verbose_name=_('display weight'),
         help_text=_('Fields with higher weights appear lower in a form.'),
     )
-    validation_minimum = models.BigIntegerField(
+    validation_minimum = models.DecimalField(
+        max_digits=VALIDATION_BOUND_MAX_DIGITS,
+        decimal_places=VALIDATION_BOUND_DECIMAL_PLACES,
         blank=True,
         null=True,
         verbose_name=_('minimum value'),
         help_text=_('Minimum allowed value (for numeric fields)'),
     )
-    validation_maximum = models.BigIntegerField(
+    validation_maximum = models.DecimalField(
+        max_digits=VALIDATION_BOUND_MAX_DIGITS,
+        decimal_places=VALIDATION_BOUND_DECIMAL_PLACES,
         blank=True,
         null=True,
         verbose_name=_('maximum value'),
@@ -4491,6 +4566,12 @@ class CustomObjectTypeField(CloningMixin, ExportTemplatesMixin, ChangeLoggedMode
     def clean(self):
         super().clean()
 
+        # A YAML document can give .inf or .nan as a limit; nothing can be compared with those.
+        for attr in ('validation_minimum', 'validation_maximum'):
+            bound = getattr(self, attr)
+            if isinstance(bound, (float, decimal.Decimal)) and not decimal.Decimal(bound).is_finite():
+                raise ValidationError({attr: _('Must be a finite number.')})
+
         # A field cannot serve as both the primary display name and a context field
         if self.primary and self.context:
             raise ValidationError(_('A field cannot be both the primary display field and a context field.'))
@@ -4560,6 +4641,44 @@ class CustomObjectTypeField(CloningMixin, ExportTemplatesMixin, ChangeLoggedMode
             if self.validation_maximum:
                 raise ValidationError({'validation_maximum': _('A maximum value may be set only for numeric fields')})
 
+        # Limits must fit the values they bound: whole numbers for integers, and no more decimal
+        # places than a decimal array's elements have.
+        if self.type == CustomFieldTypeChoices.TYPE_INTEGER or (
+            is_array and self.array_element_type == ArrayElementTypeChoices.INTEGER
+        ):
+            places, places_message = 0, _('Must be a whole number for integer values.')
+        elif is_array and self.array_element_type == ArrayElementTypeChoices.DECIMAL:
+            places = ARRAY_DECIMAL_PLACES
+            places_message = _('Must have no more than {places} decimal places for decimal array elements.').format(
+                places=ARRAY_DECIMAL_PLACES
+            )
+        else:
+            places = None
+        for attr in ('validation_minimum', 'validation_maximum'):
+            bound = getattr(self, attr)
+            if bound is None or isinstance(bound, bool):
+                continue
+            try:
+                bound = decimal.Decimal(str(bound))
+                too_precise = places is not None and bound != round(bound, places)
+                # The schema format writes a fractional limit as a float, which holds only so many digits.
+                too_long = (
+                    bound != bound.to_integral_value()
+                    and len(bound.normalize().as_tuple().digits) > VALIDATION_BOUND_FRACTIONAL_DIGITS
+                )
+            except (decimal.InvalidOperation, ValueError):
+                continue  # not a number the field can store; its own validation reports it
+            if too_precise:
+                raise ValidationError({attr: places_message})
+            if too_long:
+                raise ValidationError(
+                    {
+                        attr: _('A limit with decimal places can have no more than {digits} digits in total.').format(
+                            digits=VALIDATION_BOUND_FRACTIONAL_DIGITS
+                        )
+                    }
+                )
+
         # Regex validation can be set only for text fields
         regex_types = (
             CustomFieldTypeChoices.TYPE_TEXT,
@@ -4623,20 +4742,29 @@ class CustomObjectTypeField(CloningMixin, ExportTemplatesMixin, ChangeLoggedMode
             # here would either probe main's table from a branch context or
             # fail outright if the table only exists in the branch schema.
             probe_conn = _get_schema_connection()
-            try:
-                with transaction.atomic(using=probe_conn.alias), probe_conn.schema_editor() as test_schema_editor:
-                    test_schema_editor.alter_field(model, old_field, model_field)
-                    # If we get here, the constraint was applied successfully
-                    # Now raise a custom exception to rollback the test transaction
-                    raise UniquenessConstraintTestError()
-            except UniquenessConstraintTestError:
-                # The constraint can be applied, validation passes
-                pass
-            except IntegrityError:
-                # The constraint cannot be applied due to existing non-unique values
-                raise ValidationError(
-                    {'unique': _("Custom objects with non-unique values already exist so this action isn't permitted")}
-                )
+            with deferred_constraints_flushed(
+                probe_conn,
+                [model._meta.db_table],
+                _object_fk_columns(model, self._original_name, self.original.type, self.original.is_polymorphic),
+            ):
+                try:
+                    with transaction.atomic(using=probe_conn.alias), probe_conn.schema_editor() as test_schema_editor:
+                        test_schema_editor.alter_field(model, old_field, model_field)
+                        # If we get here, the constraint was applied successfully
+                        # Now raise a custom exception to rollback the test transaction
+                        raise UniquenessConstraintTestError()
+                except UniquenessConstraintTestError:
+                    # The constraint can be applied, validation passes
+                    pass
+                except IntegrityError:
+                    # The constraint cannot be applied due to existing non-unique values
+                    raise ValidationError(
+                        {
+                            'unique': _(
+                                "Custom objects with non-unique values already exist so this action isn't permitted"
+                            )
+                        }
+                    )
 
         # Toggling a field from optional to required can strand existing rows that
         # left it blank: blank=False is checked by full_clean() against every field
@@ -5104,9 +5232,13 @@ class CustomObjectTypeField(CloningMixin, ExportTemplatesMixin, ChangeLoggedMode
                 if type(value) is not int:
                     raise ValidationError(_('Value must be an integer.'))
                 if self.validation_minimum is not None and value < self.validation_minimum:
-                    raise ValidationError(_('Value must be at least {minimum}').format(minimum=self.validation_minimum))
+                    raise ValidationError(
+                        _('Value must be at least {minimum}').format(minimum=format_bound(self.validation_minimum))
+                    )
                 if self.validation_maximum is not None and value > self.validation_maximum:
-                    raise ValidationError(_('Value must not exceed {maximum}').format(maximum=self.validation_maximum))
+                    raise ValidationError(
+                        _('Value must not exceed {maximum}').format(maximum=format_bound(self.validation_maximum))
+                    )
 
             # Validate decimal
             elif self.type == CustomFieldTypeChoices.TYPE_DECIMAL:
@@ -5115,9 +5247,13 @@ class CustomObjectTypeField(CloningMixin, ExportTemplatesMixin, ChangeLoggedMode
                 except decimal.InvalidOperation:
                     raise ValidationError(_('Value must be a decimal.'))
                 if self.validation_minimum is not None and value < self.validation_minimum:
-                    raise ValidationError(_('Value must be at least {minimum}').format(minimum=self.validation_minimum))
+                    raise ValidationError(
+                        _('Value must be at least {minimum}').format(minimum=format_bound(self.validation_minimum))
+                    )
                 if self.validation_maximum is not None and value > self.validation_maximum:
-                    raise ValidationError(_('Value must not exceed {maximum}').format(maximum=self.validation_maximum))
+                    raise ValidationError(
+                        _('Value must not exceed {maximum}').format(maximum=format_bound(self.validation_maximum))
+                    )
 
             # Validate boolean
             elif self.type == CustomFieldTypeChoices.TYPE_BOOLEAN and value not in [
@@ -5319,11 +5455,20 @@ class CustomObjectTypeField(CloningMixin, ExportTemplatesMixin, ChangeLoggedMode
         # data rewritten but the field record un-persisted (or vice versa).
         with transaction.atomic(using=schema_conn.alias):
             with schema_conn.schema_editor() as schema_editor:
+                # Pending deferred FK checks would block the ALTER TABLE below.  An
+                # edit that changes nothing in the database (e.g. a label) skips them.
+                flush_deferred_constraints(
+                    schema_editor,
+                    [model._meta.db_table],
+                    ()
+                    if self._state.adding
+                    else _object_fk_columns(
+                        model, self._original_name, self._original_type, self._original_is_polymorphic
+                    ),
+                    before_first_statement=not self._state.adding,
+                )
                 if self._state.adding:
                     if self.type == CustomObjectFieldTypeChoices.TYPE_COORDINATES:
-                        # Flush pending DEFERRABLE FK trigger events before ALTER TABLE,
-                        # as _schema_add_field does.
-                        schema_editor.execute('SET CONSTRAINTS ALL IMMEDIATE')
                         # Coordinates expand into two concrete columns (latitude/longitude).
                         for column_name, model_field in field_type.get_model_field(self).items():
                             bind_for_ddl(model_field, model, column_name)
@@ -5360,6 +5505,8 @@ class CustomObjectTypeField(CloningMixin, ExportTemplatesMixin, ChangeLoggedMode
                             else:
                                 schema_editor.add_field(model, title_field)
                         _apply_deferred_co_field(self)
+                        if self.type == CustomFieldTypeChoices.TYPE_MULTIOBJECT:
+                            _fill_multiobject_default(self, schema_conn)
                 else:
                     if self.type == CustomObjectFieldTypeChoices.TYPE_COORDINATES:
                         # Only a rename touches the schema; other attribute changes
@@ -5569,11 +5716,16 @@ class CustomObjectTypeField(CloningMixin, ExportTemplatesMixin, ChangeLoggedMode
             _unwire_polymorphic_reverse_descriptors(self)
 
         with schema_conn.schema_editor() as schema_editor:
-            # Flush deferred FK trigger events before any ALTER TABLE or DROP TABLE.
-            # PostgreSQL rejects DDL with "pending trigger events" when a row
-            # deletion (e.g. from the branching revert path) has queued events on
-            # a DEFERRABLE FK column.  Guards all removal paths below.
-            schema_editor.execute('SET CONSTRAINTS ALL IMMEDIATE')
+            # Pending deferred FK checks (e.g. from a row deletion on the branching
+            # revert path) would block any ALTER TABLE or DROP TABLE below.
+            flush_deferred_constraints(
+                schema_editor,
+                [
+                    model._meta.db_table,
+                    *([self.through_table_name] if self.type == CustomFieldTypeChoices.TYPE_MULTIOBJECT else []),
+                ],
+                _object_fk_columns(model, self.name, self.type, self.is_polymorphic),
+            )
             if self.type == CustomObjectFieldTypeChoices.TYPE_COORDINATES:
                 # Drop both backing columns (latitude/longitude).
                 for column_name, model_field in field_type.get_model_field(self).items():
@@ -6193,19 +6345,20 @@ class CustomObjectTypeConstraint(ChangeLoggedModel):
             raise ValidationError(_('A field this constraint uses no longer exists.'))
         # Route through the branch's connection so the probe runs in the active schema.
         probe_conn = _get_schema_connection()
-        try:
-            with transaction.atomic(using=probe_conn.alias), probe_conn.schema_editor() as schema_editor:
-                _drop_db_constraint(schema_editor, model, constraint.name)
-                schema_editor.add_constraint(model, constraint)
-                raise UniquenessConstraintTestError()
-        except UniquenessConstraintTestError:
-            pass
-        except IntegrityError:
-            if self.type == ConstraintTypeChoices.CHECK:
-                message = _('Existing {model} objects already break this rule.')
-            else:
-                message = _('Existing {model} objects already have duplicate values for these fields.')
-            raise ValidationError(message.format(model=self.custom_object_type.get_verbose_name()))
+        with deferred_constraints_flushed(probe_conn, [model._meta.db_table]):
+            try:
+                with transaction.atomic(using=probe_conn.alias), probe_conn.schema_editor() as schema_editor:
+                    _drop_db_constraint(schema_editor, model, constraint.name)
+                    schema_editor.add_constraint(model, constraint)
+                    raise UniquenessConstraintTestError()
+            except UniquenessConstraintTestError:
+                pass
+            except IntegrityError:
+                if self.type == ConstraintTypeChoices.CHECK:
+                    message = _('Existing {model} objects already break this rule.')
+                else:
+                    message = _('Existing {model} objects already have duplicate values for these fields.')
+                raise ValidationError(message.format(model=self.custom_object_type.get_verbose_name()))
 
     def _definition_changed(self):
         # Compared against the stored row rather than a from_db() snapshot so that
@@ -6256,6 +6409,7 @@ class CustomObjectTypeConstraint(ChangeLoggedModel):
 
         with transaction.atomic(using=schema_conn.alias):
             with schema_conn.schema_editor() as schema_editor:
+                flush_deferred_constraints(schema_editor, [model._meta.db_table])
                 if previous and previous != (self.name, self.type):
                     _drop_db_constraint(schema_editor, model, self.get_db_name(self.custom_object_type_id, *previous))
                 # Drop and re-create, so a replayed save (branch merge) is idempotent.
@@ -6275,6 +6429,7 @@ class CustomObjectTypeConstraint(ChangeLoggedModel):
         model = self.custom_object_type.get_model()
         with transaction.atomic(using=schema_conn.alias):
             with schema_conn.schema_editor() as schema_editor:
+                flush_deferred_constraints(schema_editor, [model._meta.db_table])
                 _drop_db_constraint(schema_editor, model, self.db_name)
             self.custom_object_type.clear_model_cache(self.custom_object_type_id)
             self.custom_object_type.snapshot()

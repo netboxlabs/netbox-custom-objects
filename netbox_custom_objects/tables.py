@@ -16,7 +16,7 @@ from netbox_custom_objects.models import (
     CustomObjectTypeConstraint,
     CustomObjectTypeField,
 )
-from netbox_custom_objects.utilities import polymorphic_m2m_field_names
+from netbox_custom_objects.utilities import format_bound, polymorphic_m2m_field_names
 
 __all__ = (
     'CustomObjectTable',
@@ -196,6 +196,12 @@ class CustomObjectTypeFieldTable(NetBoxTable):
             'created',
             'last_updated',
         )
+
+    def render_validation_minimum(self, value):
+        return format_bound(value)
+
+    def render_validation_maximum(self, value):
+        return format_bound(value)
 
 
 class CustomObjectTable(NetBoxTable):

@@ -37,7 +37,7 @@ The following attributes are available when creating or editing a Custom Object 
 | `Must be unique` | When enabled, no two objects of this type may share the same value for this field. Not supported for `boolean`, `multiobject` or `coordinates` fields, and can't be enabled while existing objects share a value. To make a combination of fields unique, add a [constraint](index.md#adding-constraints-to-the-custom-object-type) instead. |
 | `Primary name field` | Uses this field's value as the object's display name, unless the type has a display expression. Enabling it clears the primary setting on the type's other fields. A field can't be both primary and a context field. |
 | `Context field` | When enabled, this field's value is shown as context when this object is referenced by another object. |
-| `Default` | Default value pre-populated when creating a new object. Must be a valid JSON value. When a non-polymorphic `multiobject` field with a default is saved in the web UI, the default is also applied to every existing object that has no value. Saving through the REST API or portable schema doesn't do this. |
+| `Default` | Default value pre-populated when creating a new object. Must be a valid JSON value. When a field with a default is added, existing objects get the default too (except for polymorphic `object` and `multiobject` fields), however the field is added. Changing a field's default later only affects new objects. |
 | `Display weight` | Controls the field's position in forms and detail views; higher weights appear lower. Default: `100`. |
 | `Search weight` | Relevance weight for full-text search. Lower values are more important; `0` disables search indexing for this field. Default: `500`. |
 | `Filter logic` | `Loose` (match any substring), `Exact` (match whole value), or `Disabled` (no filter). Loose and Exact only differ for text, long text and URL fields. Default: `Loose`. |
@@ -63,8 +63,8 @@ Field types: `integer`, `decimal`
 
 | Attribute | Description |
 |-----------|-------------|
-| `Minimum value` | Minimum allowed numeric value. |
-| `Maximum value` | Maximum allowed numeric value. |
+| `Minimum value` | Minimum allowed numeric value. A `decimal` field's limit may have up to 4 decimal places; an `integer` field's must be a whole number. |
+| `Maximum value` | Maximum allowed numeric value. A `decimal` field's limit may have up to 4 decimal places; an `integer` field's must be a whole number. |
 
 A `decimal` value has up to 16 digits in total, 4 of them after the decimal point, as
 for a NetBox decimal custom field.
@@ -130,7 +130,7 @@ An `array` field stores a list of values of one type in a single PostgreSQL arra
 | `Tuple size` | Store a list of tuples of this many values (at least 2), e.g. `3` for (x, y, z) points. Leave blank for a list of single values. Cannot be changed after the field is created. |
 | `Minimum length` / `Maximum length` | The minimum and maximum number of items (values, or tuples). |
 | `Validation regex` | For text elements: a regular expression every value must match. |
-| `Minimum value` / `Maximum value` | For integer and decimal elements: the range every value must fall in. |
+| `Minimum value` / `Maximum value` | For integer and decimal elements: the range every value must fall in. Limits for integer elements must be whole numbers, and for decimal elements may have up to 2 decimal places. |
 
 For example, an `array` field with element type `Integer`, tuple size `3` and minimum length
 `2` accepts `[[0, 0, 0], [10, 0, 5]]`, and rejects `[[0, 0]]` (a tuple of the wrong size) and

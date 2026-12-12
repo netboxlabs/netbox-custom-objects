@@ -2,6 +2,8 @@
 Tests for the CustomObjectTypeField model.
 """
 
+import json
+from decimal import Decimal
 from unittest import mock
 
 from django.apps import apps as django_apps
@@ -18,13 +20,14 @@ from extras.models import CustomFieldChoiceSet, ScriptModule
 from netbox_custom_objects import models as models_module
 from netbox_custom_objects.api.serializers import get_serializer_class
 from netbox_custom_objects.constants import APP_LABEL
-from netbox_custom_objects.field_types import PolymorphicObjectReverseDescriptor
+from netbox_custom_objects.field_types import FIELD_TYPE_CLASS, PolymorphicObjectReverseDescriptor
 from netbox_custom_objects.models import (
     CustomObjectType,
     CustomObjectTypeField,
     _reverse_accessors,
     model_in_generation,
 )
+from netbox_custom_objects.tables import CustomObjectTypeFieldTable
 
 from ..base import CustomObjectsTestCase
 
@@ -1690,3 +1693,222 @@ class LazyForeignKeySaveResolutionTestCase(CustomObjectsTestCase, TestCase):
         )
         self.assertEqual(field.name, 'target_ref')
         self.assertEqual(field.type, 'object')
+
+
+class MultiObjectDefaultTestCase(CustomObjectsTestCase, TestCase):
+    """A new multi-object field's default is filled into existing objects once, however the field is added."""
+
+    def setUp(self):
+        super().setUp()
+        self.site_a = Site.objects.create(name='Default A', slug='default-a')
+        self.site_b = Site.objects.create(name='Default B', slug='default-b')
+        self.cot = self.create_simple_custom_object_type(name='mo_default', slug='mo-default')
+        model = self.cot.get_model()
+        self.first = model.objects.create(name='first')
+        self.second = model.objects.create(name='second')
+
+    def _add_field(self, default=None, **kwargs):
+        return self.create_custom_object_type_field(
+            self.cot,
+            name='sites',
+            type='multiobject',
+            related_object_type=self.get_site_object_type(),
+            default=[self.site_a.pk, self.site_b.pk] if default is None else default,
+            **kwargs,
+        )
+
+    def _sites(self, obj):
+        return set(self.cot.get_model(no_cache=True).objects.get(pk=obj.pk).sites.values_list('pk', flat=True))
+
+    def test_new_field_fills_existing_objects(self):
+        self._add_field()
+        self.assertEqual(self._sites(self.first), {self.site_a.pk, self.site_b.pk})
+        self.assertEqual(self._sites(self.second), {self.site_a.pk, self.site_b.pk})
+
+    def test_missing_default_ids_are_ignored(self):
+        self._add_field(default=[self.site_a.pk, 999_999])
+        self.assertEqual(self._sites(self.first), {self.site_a.pk})
+
+    def test_changing_the_default_leaves_existing_objects_alone(self):
+        field = self._add_field(default=[self.site_a.pk])
+        self.cot.get_model(no_cache=True).objects.get(pk=self.first.pk).sites.clear()
+        field = CustomObjectTypeField.objects.get(pk=field.pk)
+        field.default = [self.site_b.pk]
+        field.save()
+        self.assertEqual(self._sites(self.first), set())
+        self.assertEqual(self._sites(self.second), {self.site_a.pk})
+
+    def test_editing_the_field_in_the_form_leaves_cleared_values_alone(self):
+        from netbox_custom_objects.forms import CustomObjectTypeFieldForm
+
+        field = self._add_field()
+        self.cot.get_model(no_cache=True).objects.get(pk=self.first.pk).sites.clear()
+
+        field = CustomObjectTypeField.objects.get(pk=field.pk)
+        unbound = CustomObjectTypeFieldForm(instance=field)
+        data = {name: unbound[name].value() for name in unbound.fields}
+        data = {name: value for name, value in data.items() if value is not None}
+        data['default'] = json.dumps(field.default)
+        data['label'] = 'Renamed label'
+        form = CustomObjectTypeFieldForm(instance=field, data=data)
+        self.assertTrue(form.is_valid(), form.errors)
+        form.save()
+
+        self.assertEqual(CustomObjectTypeField.objects.get(pk=field.pk).label, 'Renamed label')
+        self.assertEqual(self._sites(self.first), set())
+
+    def test_custom_object_target(self):
+        target = self.create_simple_custom_object_type(name='mo_default_target', slug='mo-default-target')
+        peer = target.get_model().objects.create(name='peer')
+        self.create_custom_object_type_field(
+            self.cot, name='peers', type='multiobject', related_object_type=target.object_type, default=[peer.pk]
+        )
+        obj = self.cot.get_model(no_cache=True).objects.get(pk=self.first.pk)
+        self.assertEqual(list(obj.peers.values_list('pk', flat=True)), [peer.pk])
+
+    def test_schema_apply_fills_existing_objects(self):
+        from netbox_custom_objects.schema.executor import apply_document
+        from netbox_custom_objects.schema.exporter import export_cot
+
+        self.cot.refresh_from_db()
+        type_def = export_cot(self.cot)
+        type_def['fields'].append(
+            {
+                'id': self.cot.next_schema_id + 1,
+                'name': 'sites',
+                'type': 'multiobject',
+                'related_object_type': 'dcim/site',
+                'default': [self.site_a.pk],
+            }
+        )
+        apply_document({'schema_version': '1', 'types': [type_def]})
+        self.assertEqual(self._sites(self.first), {self.site_a.pk})
+
+
+class ValidationBoundsTestCase(CustomObjectsTestCase, TestCase):
+    """Minimum and maximum values: fractional for decimals, whole numbers for integers."""
+
+    @classmethod
+    def setUpTestData(cls):
+        super().setUpTestData()
+        cls.cot = cls.create_custom_object_type(name='bounds', slug='bounds')
+
+    def test_decimal_field_keeps_fractional_bounds(self):
+        field = self.create_custom_object_type_field(
+            self.cot,
+            name='ratio',
+            type='decimal',
+            validation_minimum=Decimal('0.5'),
+            validation_maximum=Decimal('99.99'),
+        )
+        field.refresh_from_db()
+        self.assertEqual(field.validation_minimum, Decimal('0.5'))
+        self.assertEqual(field.validation_maximum, Decimal('99.99'))
+
+        model = self.cot.get_model()
+        model(ratio=Decimal('0.5')).full_clean()
+        for value in (Decimal('0.1'), Decimal('100')):
+            with self.subTest(value=value), self.assertRaises(ValidationError):
+                model(ratio=value).full_clean()
+        with self.assertRaisesMessage(ValidationError, 'Value must be at least 0.5'):
+            field.validate(Decimal('0.1'))
+
+    def test_bound_with_too_many_decimal_places_rejected(self):
+        field = CustomObjectTypeField(
+            custom_object_type=self.cot, name='ratio', type='decimal', validation_minimum=Decimal('0.12345')
+        )
+        with self.assertRaises(ValidationError) as cm:
+            field.full_clean()
+        self.assertIn('validation_minimum', cm.exception.message_dict)
+
+    def test_integer_field_rejects_fractional_bounds(self):
+        for kwargs in (
+            {'type': 'integer'},
+            {'type': 'array', 'array_element_type': 'integer'},
+        ):
+            for attr in ('validation_minimum', 'validation_maximum'):
+                with self.subTest(**kwargs, attr=attr):
+                    field = CustomObjectTypeField(custom_object_type=self.cot, name='count', **kwargs)
+                    setattr(field, attr, Decimal('6.25'))
+                    with self.assertRaises(ValidationError) as cm:
+                        field.full_clean()
+                    self.assertEqual(cm.exception.message_dict[attr], ['Must be a whole number for integer values.'])
+
+    def test_decimal_array_bounds_match_element_places(self):
+        def field(bound):
+            return CustomObjectTypeField(
+                custom_object_type=self.cot,
+                name='ratios',
+                type='array',
+                array_element_type='decimal',
+                validation_minimum=bound,
+            )
+
+        field(Decimal('0.12')).full_clean()
+        with self.assertRaises(ValidationError) as cm:
+            field(Decimal('0.125')).full_clean()
+        self.assertEqual(
+            cm.exception.message_dict['validation_minimum'],
+            ['Must have no more than 2 decimal places for decimal array elements.'],
+        )
+
+    def test_non_finite_bounds_rejected(self):
+        for field_type in ('integer', 'decimal'):
+            for bound in (float('inf'), float('nan')):
+                with self.subTest(type=field_type, bound=bound):
+                    field = CustomObjectTypeField(
+                        custom_object_type=self.cot, name='n', type=field_type, default=1, validation_minimum=bound
+                    )
+                    with self.assertRaises(ValidationError) as cm:
+                        field.full_clean()
+                    self.assertIn('validation_minimum', cm.exception.message_dict)
+
+    def test_fractional_bound_digits_limited(self):
+        for bound, ok in (
+            (Decimal('12345678901.2345'), True),  # 15 digits
+            (Decimal('99999999999.99999'), False),  # too many places anyway
+            (Decimal('999999999999.9999'), False),  # 16 digits
+            (Decimal('1000000000000000000'), True),  # whole numbers can use the full width
+        ):
+            with self.subTest(bound=bound):
+                field = CustomObjectTypeField(
+                    custom_object_type=self.cot, name='ratio', type='decimal', validation_maximum=bound
+                )
+                if ok:
+                    field.full_clean()
+                else:
+                    with self.assertRaises(ValidationError):
+                        field.full_clean()
+
+    def test_bounds_shown_without_trailing_zeros(self):
+        self.create_custom_object_type_field(
+            self.cot, name='ratio', type='decimal', validation_minimum=Decimal('0.5'), validation_maximum=Decimal('100')
+        )
+        self.create_custom_object_type_field(
+            self.cot, name='ratios', type='array', array_element_type='decimal', validation_minimum=Decimal('0.5')
+        )
+        self.cot.refresh_from_db()
+        model = self.cot.get_model()
+        with self.assertRaisesMessage(ValidationError, 'greater than or equal to 0.5.'):
+            model(ratio=Decimal('0.1')).full_clean()
+        with self.assertRaisesMessage(ValidationError, 'less than or equal to 100.'):
+            model(ratio=Decimal('101')).full_clean()
+        with self.assertRaisesMessage(ValidationError, 'greater than or equal to 0.5.'):
+            model(ratios=[Decimal('0.1')]).full_clean()
+
+        table = CustomObjectTypeFieldTable(CustomObjectTypeField.objects.filter(name='ratio'))
+        row = table.rows[0]
+        self.assertEqual((row.get_cell('validation_minimum'), row.get_cell('validation_maximum')), ('0.5', '100'))
+
+    def test_integer_field_limits_are_ints(self):
+        field = self.create_custom_object_type_field(
+            self.cot, name='count', type='integer', validation_minimum=1, validation_maximum=10
+        )
+        field.refresh_from_db()
+        field_type = FIELD_TYPE_CLASS['integer']()
+        for limits in (field_type.get_form_field(field), field_type.get_serializer_field(field)):
+            with self.subTest(limits=type(limits).__name__):
+                self.assertEqual((limits.min_value, limits.max_value), (1, 10))
+                self.assertIs(type(limits.min_value), int)
+        with self.assertRaisesMessage(ValidationError, 'Value must be at least 1'):
+            field.validate(0)
