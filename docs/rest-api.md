@@ -168,8 +168,8 @@ Field types: `integer`, `decimal`
 
 | Attribute | Description |
 |-----------|-------------|
-| `validation_minimum` | Minimum allowed value. |
-| `validation_maximum` | Maximum allowed value. |
+| `validation_minimum` | Minimum allowed value. A `decimal` field's may have up to 4 decimal places; an `integer` field's must be a whole number. |
+| `validation_maximum` | Maximum allowed value. A `decimal` field's may have up to 4 decimal places; an `integer` field's must be a whole number. |
 
 ### Array Fields
 
@@ -193,7 +193,7 @@ Field type: `array`
 | `array_tuple_size` | Store a list of tuples of this many values (at least 2); `null` for a list of single values. Cannot be changed after creation. |
 | `array_min_length`, `array_max_length` | Minimum and maximum number of items (at least 1 when set). |
 | `validation_regex` | For `text` elements: a regular expression every value must match. |
-| `validation_minimum`, `validation_maximum` | For `integer` and `decimal` elements: the allowed range of every value. |
+| `validation_minimum`, `validation_maximum` | For `integer` and `decimal` elements: the allowed range of every value. Limits for `integer` elements must be whole numbers, and for `decimal` elements may have up to 2 decimal places. |
 
 An object's value is a JSON list, e.g. `"waypoints": [[0, 0, 0], [10, 0, 5]]`.
 

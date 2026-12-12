@@ -80,9 +80,13 @@ from netbox_custom_objects.choices import (
 )
 from netbox_custom_objects.constants import (
     APP_LABEL,
+    ARRAY_DECIMAL_PLACES,
     CONFIG_CONTEXT_DIMENSION_FIELDS,
     DISPLAY_EXPRESSION_SEARCH_WEIGHT,
     RESERVED_FIELD_NAMES,
+    VALIDATION_BOUND_DECIMAL_PLACES,
+    VALIDATION_BOUND_FRACTIONAL_DIGITS,
+    VALIDATION_BOUND_MAX_DIGITS,
 )
 from netbox_custom_objects.field_types import (
     FIELD_TYPE_CLASS,
@@ -104,6 +108,7 @@ from netbox_custom_objects.utilities import (
     deferred_constraints_flushed,
     extract_cot_id_from_model_name,
     flush_deferred_constraints,
+    format_bound,
     generate_model,
     is_branching_enabled,
     predicate_field_ref,
@@ -4088,13 +4093,17 @@ class CustomObjectTypeField(CloningMixin, ExportTemplatesMixin, ChangeLoggedMode
         verbose_name=_('display weight'),
         help_text=_('Fields with higher weights appear lower in a form.'),
     )
-    validation_minimum = models.BigIntegerField(
+    validation_minimum = models.DecimalField(
+        max_digits=VALIDATION_BOUND_MAX_DIGITS,
+        decimal_places=VALIDATION_BOUND_DECIMAL_PLACES,
         blank=True,
         null=True,
         verbose_name=_('minimum value'),
         help_text=_('Minimum allowed value (for numeric fields)'),
     )
-    validation_maximum = models.BigIntegerField(
+    validation_maximum = models.DecimalField(
+        max_digits=VALIDATION_BOUND_MAX_DIGITS,
+        decimal_places=VALIDATION_BOUND_DECIMAL_PLACES,
         blank=True,
         null=True,
         verbose_name=_('maximum value'),
@@ -4520,6 +4529,12 @@ class CustomObjectTypeField(CloningMixin, ExportTemplatesMixin, ChangeLoggedMode
     def clean(self):
         super().clean()
 
+        # A YAML document can give .inf or .nan as a limit; nothing can be compared with those.
+        for attr in ('validation_minimum', 'validation_maximum'):
+            bound = getattr(self, attr)
+            if isinstance(bound, (float, decimal.Decimal)) and not decimal.Decimal(bound).is_finite():
+                raise ValidationError({attr: _('Must be a finite number.')})
+
         # A field cannot serve as both the primary display name and a context field
         if self.primary and self.context:
             raise ValidationError(_('A field cannot be both the primary display field and a context field.'))
@@ -4588,6 +4603,44 @@ class CustomObjectTypeField(CloningMixin, ExportTemplatesMixin, ChangeLoggedMode
                 raise ValidationError({'validation_minimum': _('A minimum value may be set only for numeric fields')})
             if self.validation_maximum:
                 raise ValidationError({'validation_maximum': _('A maximum value may be set only for numeric fields')})
+
+        # Limits must fit the values they bound: whole numbers for integers, and no more decimal
+        # places than a decimal array's elements have.
+        if self.type == CustomFieldTypeChoices.TYPE_INTEGER or (
+            is_array and self.array_element_type == ArrayElementTypeChoices.INTEGER
+        ):
+            places, places_message = 0, _('Must be a whole number for integer values.')
+        elif is_array and self.array_element_type == ArrayElementTypeChoices.DECIMAL:
+            places = ARRAY_DECIMAL_PLACES
+            places_message = _('Must have no more than {places} decimal places for decimal array elements.').format(
+                places=ARRAY_DECIMAL_PLACES
+            )
+        else:
+            places = None
+        for attr in ('validation_minimum', 'validation_maximum'):
+            bound = getattr(self, attr)
+            if bound is None or isinstance(bound, bool):
+                continue
+            try:
+                bound = decimal.Decimal(str(bound))
+                too_precise = places is not None and bound != round(bound, places)
+                # The schema format writes a fractional limit as a float, which holds only so many digits.
+                too_long = (
+                    bound != bound.to_integral_value()
+                    and len(bound.normalize().as_tuple().digits) > VALIDATION_BOUND_FRACTIONAL_DIGITS
+                )
+            except (decimal.InvalidOperation, ValueError):
+                continue  # not a number the field can store; its own validation reports it
+            if too_precise:
+                raise ValidationError({attr: places_message})
+            if too_long:
+                raise ValidationError(
+                    {
+                        attr: _('A limit with decimal places can have no more than {digits} digits in total.').format(
+                            digits=VALIDATION_BOUND_FRACTIONAL_DIGITS
+                        )
+                    }
+                )
 
         # Regex validation can be set only for text fields
         regex_types = (
@@ -5142,9 +5195,13 @@ class CustomObjectTypeField(CloningMixin, ExportTemplatesMixin, ChangeLoggedMode
                 if type(value) is not int:
                     raise ValidationError(_('Value must be an integer.'))
                 if self.validation_minimum is not None and value < self.validation_minimum:
-                    raise ValidationError(_('Value must be at least {minimum}').format(minimum=self.validation_minimum))
+                    raise ValidationError(
+                        _('Value must be at least {minimum}').format(minimum=format_bound(self.validation_minimum))
+                    )
                 if self.validation_maximum is not None and value > self.validation_maximum:
-                    raise ValidationError(_('Value must not exceed {maximum}').format(maximum=self.validation_maximum))
+                    raise ValidationError(
+                        _('Value must not exceed {maximum}').format(maximum=format_bound(self.validation_maximum))
+                    )
 
             # Validate decimal
             elif self.type == CustomFieldTypeChoices.TYPE_DECIMAL:
@@ -5153,9 +5210,13 @@ class CustomObjectTypeField(CloningMixin, ExportTemplatesMixin, ChangeLoggedMode
                 except decimal.InvalidOperation:
                     raise ValidationError(_('Value must be a decimal.'))
                 if self.validation_minimum is not None and value < self.validation_minimum:
-                    raise ValidationError(_('Value must be at least {minimum}').format(minimum=self.validation_minimum))
+                    raise ValidationError(
+                        _('Value must be at least {minimum}').format(minimum=format_bound(self.validation_minimum))
+                    )
                 if self.validation_maximum is not None and value > self.validation_maximum:
-                    raise ValidationError(_('Value must not exceed {maximum}').format(maximum=self.validation_maximum))
+                    raise ValidationError(
+                        _('Value must not exceed {maximum}').format(maximum=format_bound(self.validation_maximum))
+                    )
 
             # Validate boolean
             elif self.type == CustomFieldTypeChoices.TYPE_BOOLEAN and value not in [

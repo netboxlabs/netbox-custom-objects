@@ -63,8 +63,8 @@ Field types: `integer`, `decimal`
 
 | Attribute | Description |
 |-----------|-------------|
-| `Minimum value` | Minimum allowed numeric value. |
-| `Maximum value` | Maximum allowed numeric value. |
+| `Minimum value` | Minimum allowed numeric value. A `decimal` field's limit may have up to 4 decimal places; an `integer` field's must be a whole number. |
+| `Maximum value` | Maximum allowed numeric value. A `decimal` field's limit may have up to 4 decimal places; an `integer` field's must be a whole number. |
 
 A `decimal` value has up to 16 digits in total, 4 of them after the decimal point, as
 for a NetBox decimal custom field.
@@ -130,7 +130,7 @@ An `array` field stores a list of values of one type in a single PostgreSQL arra
 | `Tuple size` | Store a list of tuples of this many values (at least 2), e.g. `3` for (x, y, z) points. Leave blank for a list of single values. Cannot be changed after the field is created. |
 | `Minimum length` / `Maximum length` | The minimum and maximum number of items (values, or tuples). |
 | `Validation regex` | For text elements: a regular expression every value must match. |
-| `Minimum value` / `Maximum value` | For integer and decimal elements: the range every value must fall in. |
+| `Minimum value` / `Maximum value` | For integer and decimal elements: the range every value must fall in. Limits for integer elements must be whole numbers, and for decimal elements may have up to 2 decimal places. |
 
 For example, an `array` field with element type `Integer`, tuple size `3` and minimum length
 `2` accepts `[[0, 0, 0], [10, 0, 5]]`, and rejects `[[0, 0]]` (a tuple of the wrong size) and
