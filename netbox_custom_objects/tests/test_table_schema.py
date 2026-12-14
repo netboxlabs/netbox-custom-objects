@@ -4,7 +4,6 @@ Tests for schema changes to custom object tables.
 
 import sys
 from io import StringIO
-from unittest import expectedFailure
 from unittest.mock import patch
 
 from django.apps import apps
@@ -302,7 +301,6 @@ class OwnerFieldNameCollisionTestCase(CustomObjectsTestCase, TestCase):
         results = list(updated_model.objects.all())
         self.assertEqual(len(results), 2)
 
-    @expectedFailure  # A rename recreates the FK as NO ACTION and the on-commit hook doesn't restore it.
     def test_renaming_away_from_owner_keeps_on_delete_action(self):
         cot, field = self._make_owner_collision_cot('owner-rename-fk')
         field = CustomObjectTypeField.objects.get(pk=field.pk)
