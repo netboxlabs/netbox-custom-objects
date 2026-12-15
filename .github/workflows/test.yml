@@ -25,7 +25,8 @@
 # Plugin-specific legs (on top of the scaffold matrix):
 #   - NetBox `feature`, so the upcoming NetBox release is covered too. It
 #     skips the query-count checks: the baselines are shared by every leg
-#     and follow NetBox main.
+#     and follow NetBox main. It also lifts the plugin's max_version, which
+#     the upcoming release is above until support for it is confirmed.
 #   - `main` with netbox-branching installed: it changes model routing and
 #     wires extra hooks, and some tests run only when it's installed. It is
 #     split into two jobs, so neither comes near the timeout: the tests
@@ -176,6 +177,17 @@ jobs:
       - name: Install plugin (editable, with test extras)
         working-directory: netbox-custom-objects
         run: pip install -e '.[test]'
+
+      # The feature leg tests the upcoming NetBox release, which is above
+      # the plugin's max_version until support for it is confirmed. Lift
+      # the pin here instead of in the released package.
+      - name: Lift max_version for NetBox feature
+        if: ${{ matrix.netbox-ref == 'feature' }}
+        working-directory: netbox-custom-objects
+        run: |
+          sed -i -E "s/^(\s*max_version = ).*/\1None/" \
+            netbox_custom_objects/__init__.py
+          grep -qE "^\s*max_version = None$" netbox_custom_objects/__init__.py
 
       - name: Install netbox-branching
         if: ${{ matrix.branching }}
