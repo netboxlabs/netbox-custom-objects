@@ -105,6 +105,7 @@ ignore = [
     "docs/workflows/*.md",
     "docs/development/*.md",
     "mkdocs.yml",
+    "scripts/*.py",
     "testing/configuration.py",
     "testing/configuration_branching.py",
     # The test suite lives inside the package but is excluded from the dist
