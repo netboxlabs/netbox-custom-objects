@@ -1,5 +1,21 @@
 # Releases
 
+## v1.1.0-beta1
+
+This beta release adds support for NetBox v4.8.0-beta1. NetBox v4.5.2 through v4.7 remain supported.
+
+### Bug Fixes
+
+- [#789](https://github.com/netboxlabs/netbox-custom-objects/issues/789) - After a field was added or deleted in a branch merge, foreign keys were checked immediately for the rest of the merge, so a row written ahead of the object it references failed instead of being checked at commit
+- [#870](https://github.com/netboxlabs/netbox-custom-objects/issues/870) - Decimal fields couldn't have fractional validation bounds; applying a schema document stored `0.5` as `0`
+- [#892](https://github.com/netboxlabs/netbox-custom-objects/issues/892) - Renaming an Object field reset its foreign key to `ON DELETE NO ACTION`, so deletes failed with `violates foreign key constraint`
+- [#978](https://github.com/netboxlabs/netbox-custom-objects/issues/978) - A polymorphic field value read from the REST API couldn't be written back unchanged (`Must provide content_type_id or (app_label + model).`)
+- [#990](https://github.com/netboxlabs/netbox-custom-objects/issues/990) - A Multi-object field's default was filled into existing objects only by the web form, and again on every later save of the field
+- [#1015](https://github.com/netboxlabs/netbox-custom-objects/issues/1015) - Object fields renamed before the #892 fix kept an `ON DELETE NO ACTION` constraint; a migration now repairs them
+- [#1084](https://github.com/netboxlabs/netbox-custom-objects/issues/1084) - Portable schema validation rejected Custom Object Type slugs containing underscores
+
+---
+
 ## v1.0.1 (2026-12-04)
 
 ### Upgrade Notes

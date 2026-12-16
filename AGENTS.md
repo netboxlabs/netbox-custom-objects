@@ -16,7 +16,7 @@ here, follow this document.
 
 ## Repository Overview
 
-`netbox-custom-objects` is a NetBox plugin that lets users create custom object types at runtime without writing code. Each `CustomObjectType` definition generates a real Django model class backed by a real database table; instances of those models (custom objects) participate in NetBox's full feature set — tags, journals, change logging, search indexing, REST API, and more. It is owned by NetBox Labs and runs inside NetBox as a Django app (`netbox_custom_objects`, mounted at `/custom-objects/`). Requires PostgreSQL. The supported NetBox version range is in `COMPATIBILITY.md` (4.5.2 – 4.7.x at the time of writing).
+`netbox-custom-objects` is a NetBox plugin that lets users create custom object types at runtime without writing code. Each `CustomObjectType` definition generates a real Django model class backed by a real database table; instances of those models (custom objects) participate in NetBox's full feature set — tags, journals, change logging, search indexing, REST API, and more. It is owned by NetBox Labs and runs inside NetBox as a Django app (`netbox_custom_objects`, mounted at `/custom-objects/`). Requires PostgreSQL. The supported NetBox version range is in `COMPATIBILITY.md` (4.5.2 – 4.8.x at the time of writing).
 
 The repository follows the [NetBox Labs plugin scaffold](https://github.com/netboxlabs/netbox-plugin-scaffold), tracked in `.copier-answers.yml` for `copier update`. Where it departs from the scaffold is listed under [Scaffold carve-outs](#scaffold-carve-outs).
 
@@ -270,7 +270,7 @@ GitHub Actions workflows in `.github/workflows/`:
 
 - **`test.yml`** — Runs on pull requests and pushes to `main` and `feature`. Two jobs:
   - *Lint*: `pre-commit run --all-files`, then builds the in-app model help pages (`zensical build -f mkdocs.models.yml`) and checks they exist, then builds the user docs with `zensical build -s`.
-  - *Test*: runs only if lint passes. Matrix of Python 3.12 / 3.13 / 3.14 × NetBox `v4.5.2` (the `min_version` floor), `v4.7.3` and `main`, plus NetBox `feature` and `main` with netbox-branching installed (`configuration_branching`). The branching leg is split into two jobs: the tests tagged `branching` (`--tag branching`) and the rest (`--exclude-tag branching`). Coverage is collected on one leg. Spins up PostgreSQL + Redis services, installs the plugin editable, and runs `python netbox/manage.py test netbox_custom_objects.tests`.
+  - *Test*: runs only if lint passes. Matrix of Python 3.12 / 3.13 / 3.14 × NetBox `v4.5.2` (the `min_version` floor), `v4.8.0-beta1` and `main`, plus NetBox `feature` and `main` with netbox-branching installed (`configuration_branching`). The branching leg is split into two jobs: the tests tagged `branching` (`--tag branching`) and the rest (`--exclude-tag branching`). Coverage is collected on one leg. Spins up PostgreSQL + Redis services, installs the plugin editable, and runs `python netbox/manage.py test netbox_custom_objects.tests`.
 - **`release.yaml`** — Runs on published GitHub releases. Builds the in-app model help pages, then sdist + wheel with `python -m build`, and publishes to PyPI using OIDC trusted publishing.
 - **`claude-review.yml`** — Claude Code automation hook; triggers on PR comments mentioning `@claude` from collaborators.
 - **`no-blank-issue.yml`** — Closes issues opened without one of the issue templates.

@@ -14,9 +14,9 @@ forms_layout: type_files
 github_org: netboxlabs
 layout_style: custom
 models_layout: flat
-netbox_max_version: 4.7.99
+netbox_max_version: 4.8.99
 netbox_min_version: 4.5.2
-netbox_test_max_ref: v4.7.3
+netbox_test_max_ref: v4.8.0-beta1
 netbox_test_min_ref: v4.5.2
 package_name: netbox_custom_objects
 plugin_name: Custom Objects
@@ -30,5 +30,5 @@ ruff_version: 0.15.14
 serializers_layout: flat
 short_description: A plugin to manage custom objects in NetBox
 tables_layout: flat
-version: 1.0.1
+version: 1.1.0-beta1
 views_layout: flat

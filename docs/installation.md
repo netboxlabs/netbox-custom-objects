@@ -2,7 +2,7 @@
 
 ## Requirements
 
-* NetBox v4.5.2 through v4.7.x (see [`COMPATIBILITY.md`](https://github.com/netboxlabs/netbox-custom-objects/blob/main/COMPATIBILITY.md) for the supported version matrix)
+* NetBox v4.5.2 through v4.8.x (see [`COMPATIBILITY.md`](https://github.com/netboxlabs/netbox-custom-objects/blob/main/COMPATIBILITY.md) for the supported version matrix)
 * Python 3.12 or later
 * PostgreSQL (required — Custom Object Types are backed by real database tables)
 * Redis (required — used for background jobs such as search reindexing, and for the cache that keeps NetBox's worker processes in step when a Custom Object Type is deleted)

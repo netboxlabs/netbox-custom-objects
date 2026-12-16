@@ -97,18 +97,18 @@ jobs:
         python-version: ["3.12", "3.13", "3.14"]
         netbox-ref:
           - 'v4.5.2'
-          - 'v4.7.3'
+          - 'v4.8.0-beta1'
           - 'main'
         # An axis of its own, so the branching leg below is added as a new
         # job rather than merged into the existing py3.12 / main one.
         branching: [false]
         include:
           - coverage: false
-          # Collect coverage once, on the newest Python / max stable NetBox
+          # Collect coverage once, on the newest Python / max NetBox
           # leg. Avoids the min-version floor, where the table smoke test is
           # skipped (see tests/tables) and coverage would undercount.
           - python-version: '3.14'
-            netbox-ref: 'v4.7.3'
+            netbox-ref: 'v4.8.0-beta1'
             coverage: true
           - python-version: '3.12'
             netbox-ref: 'feature'
