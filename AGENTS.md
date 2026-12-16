@@ -105,8 +105,11 @@ Defer all version pins to `pyproject.toml` and `netbox_custom_objects/__init__.p
 ├── .github/workflows/
 │   ├── claude-review.yml           — Claude Code automation hook.
 │   ├── no-blank-issue.yml          — Closes issues opened without a template.
-│   ├── release.yaml                — PyPI publish on GitHub release.
+│   ├── release.yaml                — Verify and publish to PyPI on a pushed v* tag.
 │   └── test.yml                    — pre-commit + in-app docs build, then the test matrix.
+├── scripts/                        — Packaging checks run by release.yaml.
+│   ├── verify_release_tag.py       — Tag ↔ pyproject ↔ `__version__` ↔ wheel version match.
+│   └── verify_wheel_contents.py    — Wheel ships templates, migrations, schema and model docs, not tests or bytecode.
 ├── .copier-answers.yml             — Scaffold answers, for `copier update`.
 ├── .pre-commit-config.yaml         — Local quality gates.
 ├── AGENTS.md                       — This file.
@@ -271,7 +274,7 @@ GitHub Actions workflows in `.github/workflows/`:
 - **`test.yml`** — Runs on pull requests and pushes to `main` and `feature`. Two jobs:
   - *Lint*: `pre-commit run --all-files`, then builds the in-app model help pages (`zensical build -f mkdocs.models.yml`) and checks they exist, then builds the user docs with `zensical build -s`.
   - *Test*: runs only if lint passes. Matrix of Python 3.12 / 3.13 / 3.14 × NetBox `v4.5.2` (the `min_version` floor), `v4.7.3` and `main`, plus NetBox `feature` on Python 3.14 and `main` with netbox-branching installed (`configuration_branching`). The branching leg is split into two jobs: the tests tagged `branching` (`--tag branching`) and the rest (`--exclude-tag branching`). Coverage is collected on one leg. Spins up PostgreSQL + Redis services, installs the plugin editable, and runs `python netbox/manage.py test netbox_custom_objects.tests`. The `feature` job is non-blocking. It skips query-count assertions, and `testing/configuration.py` lifts the plugin's `max_version` when `NETBOX_TEST_REF=feature`, so the upcoming NetBox release can be tested before support for it is declared. To reproduce it locally against a NetBox `feature` checkout, run `NETBOX_TEST_REF=feature SKIP_QUERY_COUNTS=1 python netbox/manage.py test netbox_custom_objects.tests`.
-- **`release.yaml`** — Runs on published GitHub releases. Builds the in-app model help pages, then sdist + wheel with `python -m build`, and publishes to PyPI using OIDC trusted publishing.
+- **`release.yaml`** — Driven by pushing a `v*` tag, not by publishing a GitHub release, so pre-releases follow the same automated path as final releases. Builds the in-app model help pages, then sdist + wheel with `python -m build`, runs `twine check`, verifies the tag against the version in `pyproject.toml`, `__version__` and the wheel metadata (`scripts/verify_release_tag.py`), verifies the wheel's contents (`scripts/verify_wheel_contents.py`), rebuilds a wheel from the sdist, and smoke-tests a clean `--no-deps` install held to the same content checks. Only then does it publish to PyPI using OIDC trusted publishing and attach the artifacts to the GitHub release, drafting an empty one (marked as a pre-release when PEP 440 says the version is one) if the tag doesn't have a release yet. Release notes are written by hand, never generated. Also runs build and verification only, with no publish, on pull requests that touch packaging inputs. A `workflow_dispatch` from a `v*` tag publishes to Test PyPI instead, as an opt-in rehearsal.
 - **`claude-review.yml`** — Claude Code automation hook; triggers on PR comments mentioning `@claude` from collaborators.
 - **`no-blank-issue.yml`** — Closes issues opened without one of the issue templates.
 
@@ -311,9 +314,20 @@ GitHub Actions workflows in `.github/workflows/`:
 
 ### Cut a release
 
-1. Bump `version` in `pyproject.toml` and `__version__` in `netbox_custom_objects/__init__.py`.
+1. Bump `version` in `pyproject.toml` and `__version__` in `netbox_custom_objects/__init__.py`. The two must agree: `release.yaml` fails the build if they don't, on release PRs as well as on the tag.
 2. Update `docs/releases.md`.
-3. Tag and publish a GitHub release. `release.yaml` builds and publishes to PyPI.
+3. Push a `vX.Y.Z` tag. `release.yaml` builds, verifies, publishes to PyPI, and attaches the sdist and wheel to the GitHub release.
+4. Write the release notes. If the release was created up front, the tag push just attaches the artifacts to it; if the tag was pushed on its own, the workflow leaves an empty draft release to paste the notes into and publish.
+
+Tags must match `vX.Y.Z[designation]`. The designation makes a pre-release, and versions are compared after PEP 440 normalization, so a beta is cut by setting the version to `1.1.0-beta1` (or `1.1.0b1`) in both files and pushing either spelling of the tag:
+
+```
+git tag v1.1.0-beta1 && git push origin v1.1.0-beta1   # or: git tag v1.1.0b1
+```
+
+PyPI receives `1.1.0b1`, which `pip install netboxlabs-netbox-custom-objects` skips unless the user passes `--pre` or pins the exact version, and the draft GitHub release is marked as a pre-release automatically.
+
+To rehearse a publish without touching production PyPI, run the workflow manually (`workflow_dispatch`) against the tag. That route publishes to Test PyPI and needs a trusted publisher configured there for this project. The Run workflow button only offers workflows on `main`, so that route works once this workflow is on `main`.
 
 ## Conventions and Patterns
 
