@@ -4,8 +4,10 @@
 # PR validation: lint (pre-commit) then test matrix. The test job is
 # gated on the lint job passing, so expensive CI minutes are spent only
 # on green code. The Python axis lists the interpreter versions this
-# plugin supports; the NetBox axis covers the declared
-# min / max supported versions plus main as an early-warning canary.
+# plugin supports. The NetBox axis covers the declared min / max
+# supported versions plus main as an early-warning canary. One more leg
+# runs NetBox's feature branch, the next minor or major release, on the
+# newest Python.
 #
 # Test config:
 #   The plugin's testing/configuration.py is loaded via
@@ -22,11 +24,7 @@
 # The suite runs serially: its GraphQL schema-cache and query-count tests
 # are not yet safe with `--parallel`, whose workers share one Redis cache.
 #
-# Plugin-specific legs (on top of the scaffold matrix):
-#   - NetBox `feature`, so the upcoming NetBox release is covered too. It
-#     skips the query-count checks: the baselines are shared by every leg
-#     and follow NetBox main. It also lifts the plugin's max_version, which
-#     the upcoming release is above until support for it is confirmed.
+# Plugin-specific leg (on top of the scaffold matrix):
 #   - `main` with netbox-branching installed: it changes model routing and
 #     wires extra hooks, and some tests run only when it's installed. It is
 #     split into two jobs, so neither comes near the timeout: the tests
@@ -86,12 +84,17 @@ jobs:
     needs: lint
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    # The feature branch is unreleased, so its failures show without failing the run.
+    continue-on-error: ${{ matrix.netbox-ref == 'feature' }}
     env:
       NETBOX_CONFIGURATION: >-
         ${{ matrix.branching && 'configuration_branching' || 'configuration' }}
       PYTHONPATH: ${{ github.workspace }}/netbox-custom-objects/testing
       COVERAGE_RCFILE: ${{ github.workspace }}/netbox-custom-objects/pyproject.toml  # yamllint disable-line rule:line-length
-      SKIP_QUERY_COUNTS: ${{ matrix.skip-query-counts && '1' || '' }}
+      # testing/configuration.py lifts max_version when this is 'feature'.
+      NETBOX_TEST_REF: ${{ matrix.netbox-ref }}
+      # The query-count baseline holds a supported release's counts.
+      SKIP_QUERY_COUNTS: ${{ matrix.netbox-ref == 'feature' && '1' || '0' }}
     strategy:
       fail-fast: false
       matrix:
@@ -111,9 +114,9 @@ jobs:
           - python-version: '3.14'
             netbox-ref: 'v4.7.3'
             coverage: true
-          - python-version: '3.12'
+          - python-version: '3.14'
             netbox-ref: 'feature'
-            skip-query-counts: true
+            coverage: false
           - python-version: '3.12'
             netbox-ref: 'main'
             branching: true
@@ -177,17 +180,6 @@ jobs:
       - name: Install plugin (editable, with test extras)
         working-directory: netbox-custom-objects
         run: pip install -e '.[test]'
-
-      # The feature leg tests the upcoming NetBox release, which is above
-      # the plugin's max_version until support for it is confirmed. Lift
-      # the pin here instead of in the released package.
-      - name: Lift max_version for NetBox feature
-        if: ${{ matrix.netbox-ref == 'feature' }}
-        working-directory: netbox-custom-objects
-        run: |
-          sed -i -E "s/^(\s*max_version = ).*/\1None/" \
-            netbox_custom_objects/__init__.py
-          grep -qE "^\s*max_version = None$" netbox_custom_objects/__init__.py
 
       - name: Install netbox-branching
         if: ${{ matrix.branching }}

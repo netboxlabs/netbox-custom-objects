@@ -3,6 +3,8 @@
 #  only. It is not intended for production use.                   #
 ###################################################################
 
+import os
+
 ALLOWED_HOSTS = ['*']
 
 DATABASE = {
@@ -21,6 +23,12 @@ DATABASE = {
 PLUGINS = [
     'netbox_custom_objects',
 ]
+
+# Allow testing against upcoming NetBox releases without declaring compatibility.
+if os.environ.get('NETBOX_TEST_REF') == 'feature':
+    from netbox_custom_objects import config
+
+    config.max_version = None
 
 REDIS = {
     'tasks': {
