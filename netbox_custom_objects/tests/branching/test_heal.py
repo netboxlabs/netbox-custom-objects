@@ -22,6 +22,7 @@ from .base import (
 )
 
 if HAS_BRANCHING:
+    from netbox_branching.backends import get_branching_backend
     from netbox_branching.choices import BranchStatusChoices
     from netbox_branching.models import Branch
 
@@ -160,11 +161,9 @@ class BranchUpgradeHealTestCase(BranchingTestBase, _TestBase):
             'heal_missing', 'heal-missing', 'site_link'
         )
         branch_conn.close()
-        with main_conn.cursor() as cursor:
-            cursor.execute(f'DROP SCHEMA IF EXISTS "{branch.schema_name}" CASCADE')
-        # Simulates provisioning having failed (or the schema having been dropped)
-        # without going through the normal archive/deprovision flow.
-        Branch.objects.filter(pk=branch.pk).update(status=BranchStatusChoices.FAILED)
+        # Simulates provisioning having failed: the dataset is gone and the branch says so.
+        get_branching_backend().deprovision(branch)
+        Branch.objects.filter(pk=branch.pk).update(status=BranchStatusChoices.FAILED, provisioned=False)
 
         result = heal_all_branches(verbosity=0)
 

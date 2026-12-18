@@ -181,11 +181,11 @@ class GraphQLBranchEndpointTestCase(BranchingTestBase, _TestBase):
             if via == 'header':
                 # Django maps HTTP_X_NETBOX_BRANCH → the X-NetBox-Branch request
                 # header netbox-branching reads to activate the branch.
-                headers['HTTP_X_NETBOX_BRANCH'] = branch.schema_id
+                headers['HTTP_X_NETBOX_BRANCH'] = branch.backend_id
             elif via == 'query':
                 # The ?_branch= query param the UI uses — another branch source
                 # netbox-branching honours for any request.
-                url = f'{self.url}?_branch={branch.schema_id}'
+                url = f'{self.url}?_branch={branch.backend_id}'
         response = self.client.post(url, data={'query': query}, format='json', **headers)
         return json.loads(response.content)
 

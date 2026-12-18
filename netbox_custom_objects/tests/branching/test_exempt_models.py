@@ -203,7 +203,7 @@ class ExemptSchemaModelsTestCase(BranchingTestBase, _TestBase):
         client = APIClient()
         headers = {
             'HTTP_AUTHORIZATION': f'Token {create_token(self.user)}',
-            'HTTP_X_NETBOX_BRANCH': self.branch.schema_id,
+            'HTTP_X_NETBOX_BRANCH': self.branch.backend_id,
         }
         type_def = export_cot(self.cot)
         type_def['fields'].append({'id': self.cot.next_schema_id + 1, 'name': 'rack', 'type': 'text'})

@@ -16,7 +16,7 @@ from django.db.utils import OperationalError, ProgrammingError
 
 from netbox.plugins import PluginConfig
 
-from .branching import merging_branch_model, remember_sync_class, syncing_active_branch
+from .branching import merging_branch_model, syncing_active_branch
 from .constants import APP_LABEL as APP_LABEL
 from .utilities import (
     extract_cot_id_from_model_name,
@@ -122,7 +122,7 @@ def _register_branching_hooks_once():
     if not is_branching_enabled():
         return
 
-    # Unguarded: netbox-branching >= 1.0.4 is required (checks.E002), and an
+    # Unguarded: netbox-branching >= 2.0 is required (checks.E002), and an
     # older release should fail loudly rather than silently skip every hook.
     from netbox_branching.models import Branch
     from netbox_branching.signals import (
@@ -144,7 +144,6 @@ def _register_branching_hooks_once():
 
     from .branching import (
         add_custom_object_dependencies,
-        forward_sync_cascade,
         mark_applying_branch,
         mark_syncing_branch,
         objectchange_field_migrator,
@@ -162,7 +161,6 @@ def _register_branching_hooks_once():
         sig.connect(unmark_applying_branch, weak=False)
     pre_sync.connect(mark_syncing_branch, weak=False)
     post_sync.connect(unmark_syncing_branch, weak=False)
-    pre_delete.connect(forward_sync_cascade, weak=False)
     branching_post_migrate.connect(_heal_branch_on_migrate, weak=False)
     post_delete.connect(remove_unmerged_object_types, sender=Branch, weak=False)
 
@@ -356,7 +354,7 @@ class CustomObjectsPluginConfig(PluginConfig):
     base_url = 'custom-objects'
     # Remember to update COMPATIBILITY.md when modifying the minimum/maximum supported NetBox versions.
     min_version = '4.5.2'
-    max_version = '4.7.99'
+    max_version = '4.8.99'
     default_settings = {
         # The maximum number of Custom Object Types that may be created
         'max_custom_object_types': 50,
@@ -745,7 +743,6 @@ class CustomObjectsPluginConfig(PluginConfig):
                 except LookupError:
                     pass
                 else:
-                    remember_sync_class(context_model)
                     return context_model
             # A dynamic model built inside a transaction that then rolled back no
             # longer matches its table; rebuild it (issue #767).  See

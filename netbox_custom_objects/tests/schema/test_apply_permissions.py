@@ -246,7 +246,7 @@ class SchemaApplyBranchTestCase(TransactionCleanupMixin, _SchemaAPIMixin, Transa
             self.apply_url,
             data=self._apply_body(schema_doc),
             format='json',
-            headers={'x-netbox-branch': self.branch.schema_id},
+            headers={'x-netbox-branch': self.branch.backend_id},
         )
 
     def test_change_leaving_constraint_rolled_back_in_branch(self):

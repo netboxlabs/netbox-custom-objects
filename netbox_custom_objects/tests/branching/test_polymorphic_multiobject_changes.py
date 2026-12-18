@@ -8,14 +8,18 @@ the field's descriptor stages and the object's save() applies.
 
 import unittest
 
-from django.db import connection as main_conn
-
 from core.models import ObjectChange, ObjectType
 from dcim.models import Site
-from netbox.plugins import get_plugin_config
 from netbox_custom_objects.models import CustomObjectType, CustomObjectTypeField
 
-from .base import HAS_BRANCHING, BranchingTestBase, _make_request, _provision_branch, _TestBase
+from .base import (
+    HAS_BRANCHING,
+    BranchingTestBase,
+    _make_request,
+    _provision_branch,
+    _TestBase,
+    own_table,
+)
 
 if HAS_BRANCHING:
     from netbox_branching.choices import BranchStatusChoices
@@ -48,8 +52,9 @@ class PolymorphicMultiObjectChangeTestBase(BranchingTestBase):
 
     def _provision_branch(self):
         branch = _provision_branch('Branch A', self.MERGE_STRATEGY, self.user)
-        with main_conn.cursor() as cursor:
-            cursor.execute('SELECT to_regclass(%s)', [f'"{branch.schema_name}"."{self.field.through_table_name}"'])
+        conn, name = own_table(branch, self.field.through_table_name)
+        with conn.cursor() as cursor:
+            cursor.execute('SELECT to_regclass(%s)', [name])
             if cursor.fetchone()[0] is None:
                 self.skipTest("netbox-branching before 1.2.4 doesn't copy the field's table into a branch")
         return branch
@@ -60,15 +65,11 @@ class PolymorphicMultiObjectChangeTestBase(BranchingTestBase):
             holder.snapshot()
             holder.targets.remove(self.site_b)
 
-    def _targets(self, schema=None):
-        """The holder's target site ids in *schema*'s copy of the through table (main's by default)."""
-        schema = schema or get_plugin_config('netbox_branching', 'main_schema')
-        with main_conn.cursor() as cursor:
-            cursor.execute(
-                f'SELECT object_id FROM "{schema}"."{self.field.through_table_name}" '
-                'WHERE source_id = %s ORDER BY object_id',
-                [self.holder_pk],
-            )
+    def _targets(self, branch=None):
+        """The holder's target site ids in *branch*'s copy of the through table (main's by default)."""
+        conn, name = own_table(branch, self.field.through_table_name)
+        with conn.cursor() as cursor:
+            cursor.execute(f'SELECT object_id FROM {name} WHERE source_id = %s ORDER BY object_id', [self.holder_pk])
             return [row[0] for row in cursor.fetchall()]
 
     def test_merge(self):
@@ -105,7 +106,7 @@ class PolymorphicMultiObjectChangeTestBase(BranchingTestBase):
 
         branch.sync(user=self.user, commit=True)
 
-        self.assertEqual(self._targets(branch.schema_name), [self.site_a.pk])
+        self.assertEqual(self._targets(branch), [self.site_a.pk])
         self.assertEqual(self._targets(), [self.site_a.pk])
 
 

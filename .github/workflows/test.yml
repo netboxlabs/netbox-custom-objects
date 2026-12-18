@@ -26,11 +26,12 @@
 #   - NetBox `feature`, so the upcoming NetBox release is covered too. It
 #     skips the query-count checks: the baselines are shared by every leg
 #     and follow NetBox main.
-#   - `main` with netbox-branching installed: it changes model routing and
-#     wires extra hooks, and some tests run only when it's installed. It is
-#     split into two jobs, so neither comes near the timeout: the tests
-#     tagged `branching` (slow TransactionTestCases that provision branches)
-#     and the rest of the suite.
+#   - `feature` with netbox-branching installed: it changes model routing
+#     and wires extra hooks, and some tests run only when it's installed.
+#     netbox-branching 2.0 needs NetBox 4.8, which is `feature` until it is
+#     released. It is split into two jobs, so neither comes near the timeout:
+#     the tests tagged `branching` (slow TransactionTestCases that provision
+#     branches) and the rest of the suite.
 
 name: Test
 
@@ -114,13 +115,15 @@ jobs:
             netbox-ref: 'feature'
             skip-query-counts: true
           - python-version: '3.12'
-            netbox-ref: 'main'
+            netbox-ref: 'feature'
             branching: true
+            skip-query-counts: true
             shard: 'branching tests'
             test-args: '--tag branching'
           - python-version: '3.12'
-            netbox-ref: 'main'
+            netbox-ref: 'feature'
             branching: true
+            skip-query-counts: true
             shard: 'other tests'
             test-args: '--exclude-tag branching'
     services:
@@ -177,9 +180,13 @@ jobs:
         working-directory: netbox-custom-objects
         run: pip install -e '.[test]'
 
+      # netbox-branching 2.0 is unreleased: install its development branch.
       - name: Install netbox-branching
         if: ${{ matrix.branching }}
-        run: pip install 'netboxlabs-netbox-branching>=1.0.4,<2.0.0'
+        run: >-
+          pip install
+          'netboxlabs-netbox-branching @
+          git+https://github.com/netboxlabs/netbox-branching@v2-custom-objects'
 
       - name: Tune PostgreSQL for test performance
         run: |

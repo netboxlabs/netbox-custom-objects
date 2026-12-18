@@ -7,14 +7,20 @@ older release) falls through to main's table on the branch connection's search p
 """
 
 from django.contrib.contenttypes.models import ContentType
-from django.db import connection as main_conn
 
 from core.models import ObjectType
 from dcim.models import Site
-from netbox.plugins import get_plugin_config
 from netbox_custom_objects.models import CustomObjectType, CustomObjectTypeField
 
-from .base import HAS_BRANCHING, BranchingTestBase, _make_request, _provision_branch, _TestBase
+from .base import (
+    HAS_BRANCHING,
+    BranchingTestBase,
+    _make_request,
+    _provision_branch,
+    _TestBase,
+    drop_own_table,
+    own_table,
+)
 
 if HAS_BRANCHING:
     from netbox_branching.utilities import activate_branch
@@ -54,22 +60,22 @@ class PolymorphicThroughTableBranchTestCase(BranchingTestBase, _TestBase):
             holder.targets.add(self.site_a, self.site_b)
         self.holder_pk = holder.pk
 
-    def _rows(self, schema, holder_pk=None):
-        """A holder's target site ids in *schema*'s own copy of the through table, or None if it has none."""
-        table = self.field.through_table_name
-        with main_conn.cursor() as cursor:
-            cursor.execute('SELECT to_regclass(%s)', [f'"{schema}"."{table}"'])
+    def _rows(self, branch, holder_pk=None):
+        """A holder's target site ids in *branch*'s own copy of the through table (main's without
+        a branch), or None if it has none."""
+        conn, name = own_table(branch, self.field.through_table_name)
+        with conn.cursor() as cursor:
+            cursor.execute('SELECT to_regclass(%s)', [name])
             if cursor.fetchone()[0] is None:
                 return None
             cursor.execute(
-                f'SELECT object_id FROM "{schema}"."{table}" '
-                'WHERE source_id = %s AND content_type_id = %s ORDER BY object_id',
+                f'SELECT object_id FROM {name} WHERE source_id = %s AND content_type_id = %s ORDER BY object_id',
                 [holder_pk or self.holder_pk, self.site_ct.pk],
             )
             return [row[0] for row in cursor.fetchall()]
 
     def _main_rows(self, holder_pk=None):
-        return self._rows(get_plugin_config('netbox_branching', 'main_schema'), holder_pk)
+        return self._rows(None, holder_pk)
 
     def _remove_site_b_in(self, branch):
         with activate_branch(branch), event_tracking(_make_request(self.user)):
@@ -82,17 +88,17 @@ class PolymorphicThroughTableBranchTestCase(BranchingTestBase, _TestBase):
         self._remove_site_b_in(branch)
 
         self.assertEqual(self._main_rows(), [self.site_a.pk, self.site_b.pk])
-        self.assertEqual(self._rows(branch.schema_name), [self.site_a.pk])
+        self.assertEqual(self._rows(branch), [self.site_a.pk])
 
     def test_field_delete_in_branch_leaves_main_table(self):
         self._create_holder()
         branch = _provision_branch('Poly Branch', 'iterative', self.user)
-        self.assertIsNotNone(self._rows(branch.schema_name))
+        self.assertIsNotNone(self._rows(branch))
 
         with activate_branch(branch), event_tracking(_make_request(self.user)):
             CustomObjectTypeField.objects.get(pk=self.field.pk).delete()
 
-        self.assertIsNone(self._rows(branch.schema_name))
+        self.assertIsNone(self._rows(branch))
         self.assertEqual(self._main_rows(), [self.site_a.pk, self.site_b.pk])
         holder = self._model().objects.get(pk=self.holder_pk)
         self.assertEqual(sorted(site.pk for site in holder.targets.all()), [self.site_a.pk, self.site_b.pk])
@@ -101,8 +107,7 @@ class PolymorphicThroughTableBranchTestCase(BranchingTestBase, _TestBase):
         self._create_holder()
         branch = _provision_branch('Poly Branch', 'iterative', self.user)
         # As provisioned with netbox-branching before 1.2.4: no copy of the table.
-        with main_conn.cursor() as cursor:
-            cursor.execute(f'DROP TABLE IF EXISTS "{branch.schema_name}"."{self.field.through_table_name}"')
+        drop_own_table(branch, self.field.through_table_name, missing_ok=True)
 
         with activate_branch(branch), event_tracking(_make_request(self.user)):
             CustomObjectTypeField.objects.get(pk=self.field.pk).delete()
@@ -116,4 +121,4 @@ class PolymorphicThroughTableBranchTestCase(BranchingTestBase, _TestBase):
 
         self._remove_site_b_in(branch)
         self.assertEqual(self._main_rows(), [self.site_a.pk, self.site_b.pk])
-        self.assertEqual(self._rows(branch.schema_name), [self.site_a.pk])
+        self.assertEqual(self._rows(branch), [self.site_a.pk])

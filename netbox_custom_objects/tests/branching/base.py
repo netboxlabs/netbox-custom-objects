@@ -13,9 +13,10 @@ cannot be rolled back inside a single SAVEPOINT-based transaction.
 import logging
 import os
 import time
+from unittest import skipUnless
 
 from django.contrib.auth import get_user_model
-from django.db import connections
+from django.db import connection, connections
 from django.test import TransactionTestCase, tag
 
 from netbox_custom_objects.tests.base import (
@@ -69,6 +70,29 @@ def _provision_branch(name, merge_strategy=None, user=None, timeout=None):
     raise TimeoutError(f'Branch {name!r} did not reach READY within {timeout:.0f} s (status={branch.status!r})')
 
 
+def own_schema(branch=None):
+    """The connection reaching *branch*'s own tables, or main's without a branch, and the
+    quoted name of the schema they are in there."""
+    conn = connection if branch is None else connections[branch.connection_name]
+    with conn.cursor() as cursor:
+        cursor.execute('SELECT quote_ident(current_schema())')
+        return conn, cursor.fetchone()[0]
+
+
+def own_table(branch, table):
+    """The connection reaching *branch*'s own tables, or main's without a branch, and *table*
+    qualified so that it can't resolve to another schema's table."""
+    conn, schema = own_schema(branch)
+    return conn, f'{schema}.{conn.ops.quote_name(table)}'
+
+
+def drop_own_table(branch, table, missing_ok=False):
+    """Drop *branch*'s own copy of *table*."""
+    conn, name = own_table(branch, table)
+    with conn.cursor() as cursor:
+        cursor.execute(f'DROP TABLE {"IF EXISTS " if missing_ok else ""}{name}')
+
+
 def _close_branch_connections():
     """Close any open branch database connections.
 
@@ -77,11 +101,14 @@ def _close_branch_connections():
     pass; we log at DEBUG so a genuine bug isn't silently hidden but normal
     multi-pass teardown stays quiet.
     """
-    from django.db.utils import DatabaseError
+    from django.db.utils import ConnectionDoesNotExist, DatabaseError
 
     for branch in Branch.objects.all():
         try:
             connections[branch.connection_name].close()
+        except ConnectionDoesNotExist:
+            # Deprovisioned, on a backend whose branches are databases of their own.
+            continue
         except DatabaseError:
             logger.debug(
                 'failed to close branch connection %r',
@@ -122,3 +149,16 @@ class BranchingTestBase(TransactionCleanupMixin):
             ChangeDiff.objects.all().delete()
         # → TransactionCleanupMixin.tearDown() → TransactionTestCase
         super().tearDown()
+
+
+def branches_fall_through_to_main():
+    """Whether a branch reads main's table when it has none of its own, as a schema does."""
+    from netbox_branching.backends import SchemaBranchingBackend, get_branching_backend
+
+    return isinstance(get_branching_backend(), SchemaBranchingBackend)
+
+
+requires_fall_through = skipUnless(
+    is_branching_enabled() and branches_fall_through_to_main(),
+    "the branching backend's branches don't fall through to main's tables",
+)

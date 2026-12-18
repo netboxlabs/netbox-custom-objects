@@ -22,7 +22,14 @@ from netbox_custom_objects.models import (
     shadow_main_tables,
 )
 
-from .base import HAS_BRANCHING, BranchingTestBase, _make_request, _provision_branch, _TestBase
+from .base import (
+    HAS_BRANCHING,
+    BranchingTestBase,
+    _make_request,
+    _provision_branch,
+    _TestBase,
+    requires_fall_through,
+)
 from .test_exempt_models import OLD_DOCS_MODELS, _exempt
 
 if HAS_BRANCHING:
@@ -128,8 +135,9 @@ class BranchDeleteWithMainSchemaTestCase(BranchingTestBase, _TestBase):
             self.assertEqual(holder.site_id, self.other_site.pk)
         with connections[branch.connection_name].cursor() as cursor:
             cursor.execute(
-                'SELECT table_type FROM information_schema.tables WHERE table_schema = %s AND table_name = %s',
-                [branch.schema_name, cot.get_database_table_name()],
+                'SELECT table_type FROM information_schema.tables '
+                'WHERE table_schema = current_schema() AND table_name = %s',
+                [cot.get_database_table_name()],
             )
             self.assertEqual(cursor.fetchone()[0], 'BASE TABLE')
 
@@ -242,6 +250,7 @@ class BranchDeleteWithMainSchemaTestCase(BranchingTestBase, _TestBase):
         with activate_branch(branch):
             self.assertEqual(list(self._model(cot).objects.get(name='holder-1').sites.all()), [self.other_site])
 
+    @requires_fall_through
     def test_type_created_in_main_after_branch_with_exempt_definitions(self):
         self.enterContext(_exempt(OLD_DOCS_MODELS))
         # netbox-branching sets the object types' features from exempt_models at startup, and
@@ -278,8 +287,9 @@ class BranchDeleteWithMainSchemaTestCase(BranchingTestBase, _TestBase):
         def relation():
             with conn.cursor() as cursor:
                 cursor.execute(
-                    'SELECT oid, relkind FROM pg_class WHERE relnamespace = %s::regnamespace AND relname = %s',
-                    [branch.schema_name, table],
+                    'SELECT oid, relkind FROM pg_class '
+                    'WHERE relnamespace = current_schema()::regnamespace AND relname = %s',
+                    [table],
                 )
                 return cursor.fetchone()
 
@@ -294,8 +304,8 @@ class BranchDeleteWithMainSchemaTestCase(BranchingTestBase, _TestBase):
             shadow_main_tables(conn, {model._meta.db_table: model})
             with conn.cursor() as cursor:
                 cursor.execute(
-                    'SELECT relkind FROM pg_class WHERE relnamespace = %s::regnamespace AND relname = %s',
-                    [branch.schema_name, model._meta.db_table],
+                    'SELECT relkind FROM pg_class WHERE relnamespace = current_schema()::regnamespace AND relname = %s',
+                    [model._meta.db_table],
                 )
                 self.assertEqual(cursor.fetchone()[0], 'r')
 

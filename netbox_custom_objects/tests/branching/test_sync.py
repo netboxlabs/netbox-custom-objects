@@ -20,6 +20,7 @@ from .base import (
     _make_request,
     _provision_branch,
     _TestBase,
+    drop_own_table,
 )
 
 if HAS_BRANCHING:
@@ -124,8 +125,7 @@ class ReplayMissingThroughTableTestCase(BranchingTestBase, _TestBase):
         site = Site.objects.create(name='Replay Site', slug='replay-site')
         through_table = cot.get_model()._meta.get_field('sites').remote_field.through._meta.db_table
         branch = _provision_branch('Replay Branch', 'iterative', self.user)
-        with connections[branch.connection_name].cursor() as cursor:
-            cursor.execute(f'DROP TABLE "{branch.schema_name}"."{through_table}"')
+        drop_own_table(branch, through_table)
 
         with activate_branch(branch):
             model = CustomObjectType.objects.get(pk=cot.pk).get_model()
@@ -156,8 +156,7 @@ class ReplayMissingThroughTableTestCase(BranchingTestBase, _TestBase):
         through_table = field.through_table_name
         branch = _provision_branch('Replay Branch', 'iterative', self.user)
         # Provisioning doesn't copy polymorphic through tables yet; drop the copy if it does.
-        with connections[branch.connection_name].cursor() as cursor:
-            cursor.execute(f'DROP TABLE IF EXISTS "{branch.schema_name}"."{through_table}"')
+        drop_own_table(branch, through_table, missing_ok=True)
 
         with activate_branch(branch):
             model = CustomObjectType.objects.get(pk=cot.pk).get_model()

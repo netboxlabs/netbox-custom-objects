@@ -9,8 +9,8 @@ Custom Objects fully supports [NetBox Branching](https://netboxlabs.com/docs/ext
 
 Using Custom Objects together with NetBox Branching requires:
 
-- NetBox 4.6.2 or later
-- netbox-branching 1.0.4 or later (published on PyPI as `netboxlabs-netbox-branching`)
+- NetBox 4.8 or later
+- netbox-branching 2.0 or later (published on PyPI as `netboxlabs-netbox-branching`)
 
 These requirements apply only when `netbox_branching` is in `PLUGINS`. Without it, the standard [compatibility matrix](https://github.com/netboxlabs/netbox-custom-objects/blob/main/COMPATIBILITY.md) applies.
 
@@ -18,9 +18,8 @@ NetBox runs these system checks at startup:
 
 | Check | Level | Meaning |
 |-------|-------|---------|
-| `netbox_custom_objects.E001` | Error | NetBox is older than 4.6.2. |
-| `netbox_custom_objects.E002` | Error | netbox-branching is older than 1.0.4. |
-| `netbox_custom_objects.W001` | Warning | netbox-branching is installed, but its version can't be determined (for example, an editable checkout without package metadata), so the 1.0.4 requirement can't be verified. |
+| `netbox_custom_objects.E001` | Error | NetBox is older than 4.8. |
+| `netbox_custom_objects.E002` | Error | netbox-branching is older than 2.0. |
 | `netbox_custom_objects.W004` | Warning | netbox-branching's `exempt_models` includes Custom Objects models (see below). |
 
 ## Setup
@@ -64,7 +63,7 @@ When an upgrade adds columns to Custom Object Type tables, `manage.py migrate` u
 ## Known Limitations
 
 - **Reverting a deleted Custom Object Type doesn't restore its objects.** If a Custom Object Type is deleted in a branch and the branch is merged and then reverted, the type, its fields and its table come back with their original IDs, but its objects don't. Deleting the type drops its table directly, so there is no change record for each object to replay.
-- **Polymorphic Multi-object fields need netbox-branching 1.2.4 or later.** Older releases don't give a new branch its own copy of the table of a polymorphic Multi-object field that already exists in main, so changes to that field's values in the branch are made in main. Fields added in the branch, or synced into it from main, get their own copy either way. netbox-branching 1.2.4 requires NetBox 4.7. Branches created before upgrading still don't have their own copy, so merge or delete them.
+- **Polymorphic Multi-object fields in branches created before netbox-branching 1.2.4.** Those releases didn't give a new branch its own copy of the table of a polymorphic Multi-object field that already existed in main, so changes to that field's values in such a branch are made in main. Merge or delete those branches.
 - **Reverting after type deletion.** A merged branch cannot be reverted if a Custom Object Type whose objects it changed has since been deleted in main.
 - **Deleting an object in a branch whose Custom Object Types differ from main's.** Deleting an object that custom objects can point at (for example a Site) follows main's definition of each Custom Object Type. If the branch's table for a type doesn't have a column that main's definition uses, the deletion is refused: for example, after a field is renamed or deleted in the branch, or added in main and not yet synced. Syncing the branch fixes the cases caused by changes in main; for changes made in the branch, delete the object after the branch is merged. A sync is refused the same way if main deleted an object that objects in the branch point at, and then changed their type. It stays refused, so merge the branch without syncing, or undo main's change to the type.
 - **Reverse relations for polymorphic fields.** For a polymorphic field added in a branch, its reverse relation on the target models (the field's **Related name**) isn't available until the branch is merged.

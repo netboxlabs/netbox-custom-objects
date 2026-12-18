@@ -3,7 +3,6 @@
 import unittest
 from unittest import mock
 
-from django.db import connection as main_conn
 from django.db.models import ProtectedError
 from django.urls import reverse
 from rest_framework import status
@@ -16,7 +15,14 @@ from netbox_custom_objects.constants import APP_LABEL
 from netbox_custom_objects.models import CustomObjectType, CustomObjectTypeField, TypeReferencedInBranches
 
 from ..base import create_token
-from .base import HAS_BRANCHING, BranchingTestBase, _make_request, _provision_branch, _TestBase
+from .base import (
+    HAS_BRANCHING,
+    BranchingTestBase,
+    _make_request,
+    _provision_branch,
+    _TestBase,
+    own_table,
+)
 
 if HAS_BRANCHING:
     from netbox_branching.choices import BranchStatusChoices
@@ -55,9 +61,10 @@ class TypeDeletedInMainTestCase(BranchingTestBase, _TestBase):
     def _object_type_exists(self):
         return ObjectType.objects.filter(app_label=APP_LABEL, model=f'table{self.cot.pk}model').exists()
 
-    def _table_exists_in(self, schema):
-        with main_conn.cursor() as cursor:
-            cursor.execute('SELECT to_regclass(%s)', [f'"{schema}"."{self.table}"'])
+    def _table_exists_in(self, branch):
+        conn, name = own_table(branch, self.table)
+        with conn.cursor() as cursor:
+            cursor.execute('SELECT to_regclass(%s)', [name])
             return cursor.fetchone()[0] is not None
 
     def test_delete_refused_while_branch_has_changes_to_objects(self):
@@ -176,7 +183,7 @@ class TypeDeletedInMainTestCase(BranchingTestBase, _TestBase):
 
         with activate_branch(branch):
             self.assertFalse(CustomObjectType.objects.filter(pk=self.cot.pk).exists())
-        self.assertFalse(self._table_exists_in(branch.schema_name))
+        self.assertFalse(self._table_exists_in(branch))
         # Not re-created in main by the replayed deletion.
         self.assertFalse(self._object_type_exists())
 

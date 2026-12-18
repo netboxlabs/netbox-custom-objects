@@ -21,6 +21,7 @@ from .base import (
     _make_request,
     _provision_branch,
     _TestBase,
+    own_schema,
 )
 
 if HAS_BRANCHING:
@@ -53,7 +54,7 @@ class BranchDeletionTestCase(BranchingTestBase, _TestBase):
             site = Site.objects.create(name='Abandon Site', slug='abandon-site')
 
         branch = _provision_branch('Abandon Branch', 'iterative', self.user)
-        schema_name = branch.schema_name
+        _, branch_schema = own_schema(branch)
         branch_request = _make_request(self.user)
 
         # ── branch: create COT + fields + CO that exist ONLY in the branch ─
@@ -83,13 +84,8 @@ class BranchDeletionTestCase(BranchingTestBase, _TestBase):
             branch_multi_through = multi_field.through_table_name
             branch_co_table = cot.get_database_table_name()
 
-        # The branch's schema must exist before we delete it.
-        with main_conn.cursor() as cursor:
-            cursor.execute(
-                'SELECT 1 FROM information_schema.schemata WHERE schema_name = %s',
-                [schema_name],
-            )
-            self.assertTrue(cursor.fetchone(), f'Branch schema {schema_name!r} must exist before delete')
+        # The branch's dataset must exist before we delete it.
+        self.assertTrue(branch.provisioned)
 
         # Main must NOT have any of the branch-only state.
         self.assertFalse(
@@ -107,16 +103,14 @@ class BranchDeletionTestCase(BranchingTestBase, _TestBase):
         # ── delete (abandon) the branch ───────────────────────────────────
         branch.delete()
 
-        # Schema must be gone.
-        with main_conn.cursor() as cursor:
-            cursor.execute(
-                'SELECT 1 FROM information_schema.schemata WHERE schema_name = %s',
-                [schema_name],
-            )
-            self.assertIsNone(
-                cursor.fetchone(),
-                f'Branch schema {schema_name!r} must be dropped after Branch.delete()',
-            )
+        # A schema of its own in main's database must be gone.
+        if branch_schema != own_schema()[1]:
+            with main_conn.cursor() as cursor:
+                cursor.execute('SELECT to_regnamespace(%s)', [branch_schema])
+                self.assertIsNone(
+                    cursor.fetchone()[0],
+                    f'Branch schema {branch_schema} must be dropped after Branch.delete()',
+                )
 
         # Main is still clean — no branch-only state was promoted.
         self.assertFalse(
