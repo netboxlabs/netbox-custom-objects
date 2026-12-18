@@ -1,4 +1,4 @@
-{% extends 'generic/bulk_edit.html' %}
+{% extends "generic/bulk_edit.html" %}
 {% load form_helpers %}
 {% load helpers %}
 {% load i18n %}
@@ -67,7 +67,7 @@
           {% endif %}
         {% else %}
           {# Render all fields with poly grouping #}
-          {% include 'netbox_custom_objects/inc/bulk_edit_fields.html' %}
+          {% include "netbox_custom_objects/inc/bulk_edit_fields.html" %}
         {% endif %}
         {# Meta fields #}
         <div class="bg-primary-subtle border border-primary rounded-1 pt-3 px-3 mb-3">
