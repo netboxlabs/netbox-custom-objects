@@ -1,4 +1,4 @@
-{% extends 'generic/object.html' %}
+{% extends "generic/object.html" %}
 {% load static %}
 {% load helpers %}
 {% load perms %}
@@ -68,12 +68,12 @@
           </tr>
         </table>
       </div>
-      {% include 'inc/panels/tags.html' %}
-      {% include 'inc/panels/custom_fields.html' %}
+      {% include "inc/panels/tags.html" %}
+      {% include "inc/panels/custom_fields.html" %}
       {% plugin_left_page object %}
     </div>
     <div class="col col-md-6">
-      {% include 'inc/panels/comments.html' %}
+      {% include "inc/panels/comments.html" %}
       {% plugin_right_page object %}
       <div class="card">
         <h2 class="card-header">{% trans "Fields" %}</h2>
@@ -88,9 +88,7 @@
               <tr>
                 <th scope="row">{{ field }}</th>
                 <td>{{ field|get_field_type_verbose_name }}</td>
-                <td>
-                  {% if field.type == "object" or field.type == "multiobject" %}{{ field|get_field_object_type }}{% endif %}
-                </td>
+                <td>{% if field.type == "object" or field.type == "multiobject" %}{{ field|get_field_object_type }}{% endif %}</td>
                 <td>
                   {% if field.required %}
                     <i class="mdi mdi-asterisk text-primary"
@@ -127,7 +125,7 @@
                            type="button"
                            data-bs-toggle="dropdown"
                            style="padding-left: 2px">
-                          <span class="visually-hidden">{% trans 'Toggle Dropdown' %}</span></a>
+                          <span class="visually-hidden">{% trans "Toggle Dropdown" %}</span></a>
                         <ul class="dropdown-menu">
                           <li>
                             <a class="dropdown-item"
@@ -146,7 +144,7 @@
                         <a class="btn btn-sm btn-secondary dropdown-toggle"
                            type="button"
                            data-bs-toggle="dropdown">
-                          <span class="visually-hidden">{% trans 'Toggle Dropdown' %}</span></a>
+                          <span class="visually-hidden">{% trans "Toggle Dropdown" %}</span></a>
                         <ul class="dropdown-menu">
                           <li>
                             <a class="dropdown-item"

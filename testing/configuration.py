@@ -3,6 +3,8 @@
 #  only. It is not intended for production use.                   #
 ###################################################################
 
+import os
+
 ALLOWED_HOSTS = ['*']
 
 DATABASE = {
@@ -22,19 +24,26 @@ PLUGINS = [
     'netbox_custom_objects',
 ]
 
+# Allow testing against upcoming NetBox releases without declaring compatibility.
+if os.environ.get('NETBOX_TEST_REF') == 'feature':
+    from netbox_custom_objects import config
+
+    config.max_version = None
+
 REDIS = {
+    # Not NetBox's default 0 and 1, so tests never share queues or cache with a NetBox that uses them.
     'tasks': {
         'HOST': 'localhost',
         'PORT': 6379,
         'PASSWORD': '',
-        'DATABASE': 0,
+        'DATABASE': 15,
         'SSL': False,
     },
     'caching': {
         'HOST': 'localhost',
         'PORT': 6379,
         'PASSWORD': '',
-        'DATABASE': 1,
+        'DATABASE': 14,
         'SSL': False,
     },
 }

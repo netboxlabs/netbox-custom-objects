@@ -1,4 +1,4 @@
-{% extends 'generic/object.html' %}
+{% extends "generic/object.html" %}
 {% load static %}
 {% load custom_object_buttons %}
 {% load custom_links %}
@@ -97,7 +97,7 @@
                       {% endif %}
                     </th>
                     <td>
-                      {% if field.type == 'coordinates' %}
+                      {% if field.type == "coordinates" %}
                         {% with coords=object|get_field_value:field %}
                           {% if coords %}
                             <span>{{ coords }}</span>
@@ -114,15 +114,15 @@
                             {{ ''|placeholder }}
                           {% endif %}
                         {% endwith %}
-                      {% elif field.type == 'color' %}
+                      {% elif field.type == "color" %}
                         {% with color=object|get_field_value:field %}
                           {% if color %}
-                            {% include 'ui/attrs/color.html' with value=color %}
+                            {% include "ui/attrs/color.html" with value=color %}
                           {% else %}
                             {{ ''|placeholder }}
                           {% endif %}
                         {% endwith %}
-                      {% elif field.type == 'url' %}
+                      {% elif field.type == "url" %}
                         {% with url_html=object|get_url_field_html:field %}
                           {% if url_html %}
                             {{ url_html }}
@@ -144,7 +144,7 @@
       {% plugin_left_page object %}
     </div>
     <div class="col col-md-6">
-      {% include 'inc/panels/tags.html' %}
+      {% include "inc/panels/tags.html" %}
       {% plugin_right_page object %}
       {% for group_name, group_fields in field_groups.items %}
         {% for field in group_fields %}

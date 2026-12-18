@@ -1,4 +1,4 @@
-{% extends 'generic/bulk_import.html' %}
+{% extends "generic/bulk_import.html" %}
 {% load form_helpers %}
 {% load helpers %}
 {% load i18n %}
@@ -177,10 +177,10 @@
                         </div>
                       </div>
                     {% endif %}
-                    {% if field|widget_type == 'dateinput' %}
+                    {% if field|widget_type == "dateinput" %}
                       <br />
                       <small class="text-muted">{% trans "Format: YYYY-MM-DD" %}</small>
-                    {% elif field|widget_type == 'checkboxinput' %}
+                    {% elif field|widget_type == "checkboxinput" %}
                       <br />
                       <small class="text-muted">{% trans "Specify true or false" %}</small>
                     {% endif %}
