@@ -7,7 +7,7 @@
   <div class="card">
     <div class="table-responsive">
       {% render_table table 'inc/table.html' %}
-      {% include 'inc/paginator.html' with paginator=table.paginator page=table.page %}
+      {% include "inc/paginator.html" with paginator=table.paginator page=table.page %}
     </div>
   </div>
   {% if perms.extras.add_journalentry %}

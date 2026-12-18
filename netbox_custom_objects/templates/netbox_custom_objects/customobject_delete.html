@@ -1,4 +1,4 @@
-{% extends 'generic/_base.html' %}
+{% extends "generic/_base.html" %}
 {% load helpers %}
 {% load i18n %}
 {% block title %}
@@ -10,7 +10,7 @@
        style="display: block;
               position: static">
     <div class="modal-dialog">
-      <div class="modal-content border-1 border-danger">{% include 'netbox_custom_objects/htmx/co_delete_form.html' %}</div>
+      <div class="modal-content border-1 border-danger">{% include "netbox_custom_objects/htmx/co_delete_form.html" %}</div>
     </div>
   </div>
 {% endblock %}

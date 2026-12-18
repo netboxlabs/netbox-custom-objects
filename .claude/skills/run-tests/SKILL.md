@@ -28,7 +28,7 @@ CI runs the same command without `--keepdb`, since it starts from a fresh databa
    `testing/configuration.py` sets `PLUGINS = ['netbox_custom_objects']` and points at a local Postgres + Redis on default ports (`netbox` / `netbox` / `netbox`).
 3. Plugin installed in editable mode with test extras:
    ```bash
-   pip install -e '.[dev,test,docs]'
+   pip install -e '.[dev,docs,test]'
    ```
 4. NetBox dependencies installed: `pip install -r ../netbox/requirements.txt`.
 5. Postgres + Redis reachable on localhost (defaults).

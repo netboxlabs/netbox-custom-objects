@@ -6,7 +6,7 @@
 {% for field in form.visible_fields %}
   {% if field.name in form.meta_fields %}
     {# Handled separately in the meta section. #}
-  {% elif field.name == 'owner' or field.name == 'owner_group' %}
+  {% elif field.name == "owner" or field.name == "owner_group" %}
     {# Rendered in the Ownership section below. #}
   {% elif field.name in form.custom_object_type_poly_obj_ct_names %}
     {# Polymorphic single-object pair: heading + type selector + object picker #}

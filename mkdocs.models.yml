@@ -1,3 +1,4 @@
+---
 # Built with zensical, as NetBox's own docs are: zensical build -f mkdocs.models.yml
 site_name: NetBox Custom Objects Model Documentation
 docs_dir: docs/models

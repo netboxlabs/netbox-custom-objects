@@ -66,7 +66,7 @@ jobs:
         run: pre-commit run --all-files --show-diff-on-failure --color=always
       # Same zensical pin as the docs extra in pyproject.toml.
       - name: Install zensical
-        run: pip install 'zensical==0.0.43'
+        run: pip install 'zensical==0.1.1'
       - name: Build in-app model documentation
         run: |
           zensical build -s -f mkdocs.models.yml
@@ -89,12 +89,12 @@ jobs:
     env:
       NETBOX_CONFIGURATION: >-
         ${{ matrix.branching && 'configuration_branching' || 'configuration' }}
-      PYTHONPATH: ${{ github.workspace }}/netbox-custom-objects/testing
-      COVERAGE_RCFILE: ${{ github.workspace }}/netbox-custom-objects/pyproject.toml  # yamllint disable-line rule:line-length
       # testing/configuration.py lifts max_version when this is 'feature'.
       NETBOX_TEST_REF: ${{ matrix.netbox-ref }}
       # The query-count baseline holds a supported release's counts.
       SKIP_QUERY_COUNTS: ${{ matrix.netbox-ref == 'feature' && '1' || '0' }}
+      PYTHONPATH: ${{ github.workspace }}/netbox-custom-objects/testing
+      COVERAGE_RCFILE: ${{ github.workspace }}/netbox-custom-objects/pyproject.toml  # yamllint disable-line rule:line-length
     strategy:
       fail-fast: false
       matrix:
@@ -108,9 +108,6 @@ jobs:
         branching: [false]
         include:
           - coverage: false
-          # Collect coverage once, on the newest Python / max stable NetBox
-          # leg. Avoids the min-version floor, where the table smoke test is
-          # skipped (see tests/tables) and coverage would undercount.
           - python-version: '3.14'
             netbox-ref: 'v4.7.3'
             coverage: true

@@ -82,7 +82,7 @@ jobs:
       # generated rather than tracked in git, and ship as package data in both the sdist
       # and the wheel.
       - name: Install zensical
-        run: python -m pip install 'zensical==0.0.43'
+        run: python -m pip install 'zensical==0.1.1'
 
       - name: Build in-app model documentation
         run: zensical build -s -f mkdocs.models.yml

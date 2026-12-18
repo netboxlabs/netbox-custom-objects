@@ -1,7 +1,7 @@
 # Compatibility
 
 This document tracks the supported NetBox and Python versions for each
-release of Custom Objects.
+release of Custom Objects. Add a row for every release, newest first.
 
 | Plugin Version | Minimum NetBox Version | Maximum NetBox Version | Minimum Python |
 |----------------|------------------------|------------------------|----------------|
@@ -36,7 +36,7 @@ release of Custom Objects.
 |---|---|
 | NetBox upgrade | Test against the target NetBox version before production rollout. |
 | Upstream changes | Review the [NetBox release notes](https://docs.netbox.dev/en/stable/release-notes/). |
-| Support range change | Add a matrix row and update `PluginConfig.min_version` / `max_version`. |
+| Support range change | Change the NetBox answers with `copier update` (see `AGENTS.md`), then record the range in the next release's row. |
 
 ## Upgrading
 

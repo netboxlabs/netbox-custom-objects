@@ -31,18 +31,19 @@ if os.environ.get('NETBOX_TEST_REF') == 'feature':
     config.max_version = None
 
 REDIS = {
+    # Not NetBox's default 0 and 1, so tests never share queues or cache with a NetBox that uses them.
     'tasks': {
         'HOST': 'localhost',
         'PORT': 6379,
         'PASSWORD': '',
-        'DATABASE': 0,
+        'DATABASE': 15,
         'SSL': False,
     },
     'caching': {
         'HOST': 'localhost',
         'PORT': 6379,
         'PASSWORD': '',
-        'DATABASE': 1,
+        'DATABASE': 14,
         'SSL': False,
     },
 }
