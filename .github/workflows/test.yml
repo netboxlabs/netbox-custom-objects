@@ -91,8 +91,12 @@ jobs:
         ${{ matrix.branching && 'configuration_branching' || 'configuration' }}
       # testing/configuration.py lifts max_version when this is 'feature'.
       NETBOX_TEST_REF: ${{ matrix.netbox-ref }}
-      # The query-count baseline holds a supported release's counts.
-      SKIP_QUERY_COUNTS: ${{ matrix.netbox-ref == 'feature' && '1' || '0' }}
+      # The query-count baseline holds a supported release's counts, so
+      # skip the checks on the feature branch and pre-release tags (such
+      # as v4.8.0-beta1), whose counts can differ.
+      SKIP_QUERY_COUNTS: >-
+        ${{ (matrix.netbox-ref == 'feature'
+        || contains(matrix.netbox-ref, '-')) && '1' || '0' }}
       PYTHONPATH: ${{ github.workspace }}/netbox-custom-objects/testing
       COVERAGE_RCFILE: ${{ github.workspace }}/netbox-custom-objects/pyproject.toml  # yamllint disable-line rule:line-length
     strategy:
