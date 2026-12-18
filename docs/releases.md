@@ -1,6 +1,6 @@
 # Releases
 
-## v1.1.0-beta1
+## v1.1.0-beta1 (2026-12-18)
 
 This beta release adds support for NetBox v4.8.0-beta1. NetBox v4.5.2 through v4.7 remain supported.
 
