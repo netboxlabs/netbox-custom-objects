@@ -128,8 +128,9 @@ class BranchDeleteWithMainSchemaTestCase(BranchingTestBase, _TestBase):
             self.assertEqual(holder.site_id, self.other_site.pk)
         with connections[branch.connection_name].cursor() as cursor:
             cursor.execute(
-                'SELECT table_type FROM information_schema.tables WHERE table_schema = %s AND table_name = %s',
-                [branch.schema_name, cot.get_database_table_name()],
+                'SELECT table_type FROM information_schema.tables '
+                'WHERE table_schema = current_schema() AND table_name = %s',
+                [cot.get_database_table_name()],
             )
             self.assertEqual(cursor.fetchone()[0], 'BASE TABLE')
 
@@ -278,8 +279,9 @@ class BranchDeleteWithMainSchemaTestCase(BranchingTestBase, _TestBase):
         def relation():
             with conn.cursor() as cursor:
                 cursor.execute(
-                    'SELECT oid, relkind FROM pg_class WHERE relnamespace = %s::regnamespace AND relname = %s',
-                    [branch.schema_name, table],
+                    'SELECT oid, relkind FROM pg_class '
+                    'WHERE relnamespace = current_schema()::regnamespace AND relname = %s',
+                    [table],
                 )
                 return cursor.fetchone()
 
@@ -294,8 +296,8 @@ class BranchDeleteWithMainSchemaTestCase(BranchingTestBase, _TestBase):
             shadow_main_tables(conn, {model._meta.db_table: model})
             with conn.cursor() as cursor:
                 cursor.execute(
-                    'SELECT relkind FROM pg_class WHERE relnamespace = %s::regnamespace AND relname = %s',
-                    [branch.schema_name, model._meta.db_table],
+                    'SELECT relkind FROM pg_class WHERE relnamespace = current_schema()::regnamespace AND relname = %s',
+                    [model._meta.db_table],
                 )
                 self.assertEqual(cursor.fetchone()[0], 'r')
 

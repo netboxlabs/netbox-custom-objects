@@ -3,15 +3,12 @@
 Registered from ``__init__.ready()`` only when netbox-branching is installed.
 """
 
-import inspect
 import logging
-import weakref
 from contextvars import ContextVar
 from functools import partial
 
 from django.apps import apps
-from django.db import DEFAULT_DB_ALIAS, connection, connections, transaction
-from django.db.models.signals import pre_delete
+from django.db import DEFAULT_DB_ALIAS, connections, transaction
 from django.db.utils import OperationalError, ProgrammingError
 
 logger = logging.getLogger(__name__)
@@ -34,10 +31,6 @@ def unmark_applying_branch(sender, **kwargs):
 _syncing_branch = ContextVar('netbox_custom_objects_syncing_branch', default=None)
 
 
-# Each type's first class for the branch being synced, by type id; see forward_sync_cascade().
-_sync_classes = ContextVar('netbox_custom_objects_sync_classes', default=None)
-
-
 # The branch's SYNCING status, once read, while the transaction that read it lasts; see
 # syncing_active_branch().
 _sync_confirmed = ContextVar('netbox_custom_objects_sync_confirmed', default=None)
@@ -46,69 +39,13 @@ _sync_confirmed = ContextVar('netbox_custom_objects_sync_confirmed', default=Non
 def mark_syncing_branch(sender, branch, **kwargs):
     """netbox-branching's ``pre_sync`` receiver; see syncing_active_branch()."""
     _syncing_branch.set(branch.pk)
-    _sync_classes.set({})
     _sync_confirmed.set(None)
 
 
 def unmark_syncing_branch(sender, **kwargs):
     """Clear the branch context after a sync."""
     _syncing_branch.set(None)
-    _sync_classes.set(None)
     _sync_confirmed.set(None)
-
-
-def remember_sync_class(model):
-    """Note *model*, a type's class for the branch being synced, if it's the type's first."""
-    classes = _sync_classes.get()
-    if classes is not None:
-        classes.setdefault(model.custom_object_type_id, model)
-
-
-def _cascade_capture_receivers():
-    """netbox-branching's receivers that log the branch's own objects a replayed deletion
-    cascades to; connected only while a sync applies a deletion."""
-    receivers = []
-    for entry in pre_delete.receivers:
-        uid, receiver = entry[0][0], entry[1]
-        if isinstance(uid, str) and uid.startswith('_capture_cascade_'):
-            if isinstance(receiver, weakref.ReferenceType):
-                receiver = receiver()
-            if receiver is not None:
-                receivers.append(receiver)
-    return receivers
-
-
-def forward_sync_cascade(sender, instance, using, **kwargs):
-    """
-    ``pre_delete`` receiver: pass a deletion through a type's rebuilt class during a sync on to
-    netbox-branching's cascade logging, as a deletion through the type's first class.
-
-    During a sync, a type resolves to its class for the branch, which is rebuilt when the sync
-    replays a change to the type's fields.  netbox-branching logs the branch's own objects a
-    replayed deletion cascades to only if their class is one it looked up when the sync
-    started, so it would miss those deleted through the rebuilt class.
-    """
-    classes = _sync_classes.get()
-    if not classes:
-        return
-    first = classes.get(getattr(sender, 'custom_object_type_id', None))
-    if first is None or first is sender:
-        return
-    for receiver in _cascade_capture_receivers():
-        try:
-            params = inspect.signature(receiver).parameters
-            primary_model = params['_primary_model'].default
-            primary_pk = params['_primary_pk'].default
-        except (KeyError, TypeError, ValueError):
-            continue
-        # The object the replayed change deletes isn't a cascade.
-        if (
-            isinstance(primary_model, type)
-            and primary_model._meta.label == sender._meta.label
-            and instance.pk == primary_pk
-        ):
-            continue
-        receiver(sender=first, instance=instance, using=using, **kwargs)
 
 
 def syncing_active_branch():
@@ -514,23 +451,24 @@ def _unmerged_type_ids(cot_ids):
     """Those of *cot_ids* that are neither in main nor in any branch."""
     from netbox_branching.models import Branch
 
-    from netbox.plugins import get_plugin_config
     from netbox_custom_objects.models import CustomObjectType
 
+    def found(using):
+        return set(CustomObjectType.objects.using(using).filter(pk__in=remaining).values_list('pk', flat=True))
+
     remaining = set(cot_ids)
-    quote = connection.ops.quote_name
-    schemas = [get_plugin_config('netbox_branching', 'main_schema')]
-    schemas += [branch.schema_name for branch in Branch.objects.all()]
-    with connection.cursor() as cursor:
-        for schema in schemas:
-            if not remaining:
-                break
-            table = f'{quote(schema)}.{quote(CustomObjectType._meta.db_table)}'
-            cursor.execute('SELECT to_regclass(%s)', [table])
-            if cursor.fetchone()[0] is None:
-                continue
-            cursor.execute(f'SELECT id FROM {table} WHERE id = ANY(%s)', [list(remaining)])
-            remaining -= {row[0] for row in cursor.fetchall()}
+    remaining -= found(DEFAULT_DB_ALIAS)
+    # Each branch is asked over its own connection, and only while a type is unaccounted for.
+    for branch in Branch.objects.filter(provisioned=True):
+        if not remaining:
+            break
+        conn = connections[branch.connection_name]
+        opened = conn.connection is None
+        try:
+            remaining -= found(branch.connection_name)
+        finally:
+            if opened:
+                conn.close()
     return remaining
 
 

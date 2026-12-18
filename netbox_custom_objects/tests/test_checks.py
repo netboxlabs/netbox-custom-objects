@@ -6,7 +6,6 @@ The reserved field name check reads the database and uses ``TestCase``.
 """
 
 import unittest
-from importlib.metadata import PackageNotFoundError
 from io import StringIO
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -22,29 +21,20 @@ from netbox_custom_objects.utilities import is_branching_enabled
 from .base import CustomObjectsTestCase
 
 
-def _run(*, branching_installed=True, netbox_version='4.6.2', branching_version='1.0.4'):
+def _run(*, branching_installed=True, netbox_version='4.8.0', has_backends=True):
     """Invoke the check with each input mocked.
 
-    ``netbox_version`` / ``branching_version`` may be a version string, or an
-    Exception instance/class to simulate the failure paths (a missing
-    ``settings.RELEASE``, an unparsable version, or ``PackageNotFoundError``).
+    ``netbox_version`` may be a version string, or an Exception class to simulate a
+    missing ``settings.RELEASE``.
     """
-    # With no RELEASE attribute, accessing settings.RELEASE raises AttributeError.
-    release = SimpleNamespace(version=netbox_version) if isinstance(netbox_version, str) else None
-
-    def fake_pkg_version(_name):
-        if isinstance(branching_version, str):
-            return branching_version
-        raise branching_version  # Exception instance or class
-
     settings_stub = SimpleNamespace()
-    if release is not None:
-        settings_stub.RELEASE = release
+    if isinstance(netbox_version, str):
+        settings_stub.RELEASE = SimpleNamespace(version=netbox_version)
 
     with (
         patch.object(checks.apps, 'is_installed', return_value=branching_installed),
         patch.object(checks, 'settings', settings_stub),
-        patch.object(checks, '_pkg_version', fake_pkg_version),
+        patch.object(checks, '_branching_has_backends', return_value=has_backends),
     ):
         return checks.check_branching_compatibility(app_configs=None)
 
@@ -56,40 +46,41 @@ def _ids(errors):
 class CheckBranchingCompatibilityTestCase(SimpleTestCase):
     def test_no_branching_is_noop(self):
         """Without netbox-branching installed, the check returns no messages."""
-        self.assertEqual(_run(branching_installed=False), [])
+        self.assertEqual(_run(branching_installed=False, netbox_version='4.5.2', has_backends=False), [])
 
     def test_both_versions_satisfied(self):
         """Versions at the floor produce no errors."""
-        self.assertEqual(_run(netbox_version='4.6.2', branching_version='1.0.4'), [])
+        self.assertEqual(_run(netbox_version='4.8.0'), [])
 
-    def test_newer_versions_satisfied(self):
-        self.assertEqual(_run(netbox_version='4.7.0', branching_version='1.1.0'), [])
+    def test_newer_netbox_satisfied(self):
+        self.assertEqual(_run(netbox_version='4.9.0'), [])
 
     def test_netbox_too_old(self):
-        errors = _run(netbox_version='4.6.1', branching_version='1.0.4')
+        errors = _run(netbox_version='4.7.9')
         self.assertEqual(_ids(errors), {'netbox_custom_objects.E001'})
 
     def test_branching_too_old(self):
-        errors = _run(netbox_version='4.6.2', branching_version='1.0.3')
+        errors = _run(has_backends=False)
         self.assertEqual(_ids(errors), {'netbox_custom_objects.E002'})
 
     def test_both_too_old(self):
-        errors = _run(netbox_version='4.5.0', branching_version='0.9.0')
+        errors = _run(netbox_version='4.7.0', has_backends=False)
         self.assertEqual(_ids(errors), {'netbox_custom_objects.E001', 'netbox_custom_objects.E002'})
 
     def test_missing_release_skips_netbox_check(self):
         """A missing settings.RELEASE skips E001 but still evaluates branching."""
-        errors = _run(netbox_version=AttributeError, branching_version='1.0.3')
+        errors = _run(netbox_version=AttributeError, has_backends=False)
         self.assertEqual(_ids(errors), {'netbox_custom_objects.E002'})
 
     def test_unparsable_netbox_version_skips_netbox_check(self):
-        errors = _run(netbox_version='not-a-version', branching_version='1.0.4')
-        self.assertEqual(errors, [])
+        self.assertEqual(_run(netbox_version='not-a-version'), [])
 
-    def test_unresolvable_branching_version_warns(self):
-        """An installed-but-unmeasurable branching dist warns rather than passing silently."""
-        errors = _run(netbox_version='4.6.2', branching_version=PackageNotFoundError())
-        self.assertEqual(_ids(errors), {'netbox_custom_objects.W001'})
+    def test_installed_branching_is_told_by_its_backends(self):
+        self.assertEqual(checks._branching_has_backends(), is_branching_enabled())
+
+    def test_missing_branching_has_no_backends(self):
+        with patch.object(checks, 'find_spec', side_effect=ModuleNotFoundError):
+            self.assertFalse(checks._branching_has_backends())
 
 
 class CheckRelatedTabsRegistrationTestCase(SimpleTestCase):

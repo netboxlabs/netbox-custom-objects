@@ -279,51 +279,16 @@ def _alias_old_through(conn, old_through, new_through):
         cursor.execute(f'CREATE VIEW {old} AS SELECT * FROM {new}')
 
 
-def _share_main_id_sequence(conn, table_name, dry_run=False):
-    """In a branch, number *table_name* from main's id sequence, if main has the table.
-
-    Main's rows reach a branch, and a branch's reach main, with their ids.  A table created by
-    a sync (for a type main created after the branch) would otherwise number new rows from 1,
-    colliding with the ids main hands out, at the next create in the branch or at merge.
-    Provisioning does the same for the tables it copies, which this leaves alone.
-
-    A table a sync created before this was done may hold rows numbered from its own sequence:
-    main's sequence first moves past them.  Returns whether the table was (or, with
-    *dry_run*, would be) changed.
-    """
-    if conn.alias == DEFAULT_DB_ALIAS:
-        return False
-    with connections[DEFAULT_DB_ALIAS].cursor() as cursor:
-        cursor.execute("SELECT pg_get_serial_sequence(to_regclass(%s)::text, 'id')", [table_name])
-        sequence = cursor.fetchone()[0]
-    if not sequence:
-        return False
-    with conn.cursor() as cursor:
-        table = _qualified_name(conn, cursor, table_name)
-        cursor.execute("SELECT pg_get_serial_sequence(%s, 'id')", [table])
-        own_sequence = cursor.fetchone()[0]
-        if not own_sequence or dry_run:
-            return bool(own_sequence)
-        cursor.execute(
-            'SELECT setval(%s, used) FROM ('
-            f'SELECT GREATEST(pg_sequence_last_value(%s::regclass), (SELECT max(id) FROM {table})) AS used'
-            ') s WHERE used > COALESCE(pg_sequence_last_value(%s::regclass), 0)',
-            [sequence, own_sequence, sequence],
-        )
-        cursor.execute(f'ALTER TABLE {table} ALTER COLUMN id DROP IDENTITY IF EXISTS')
-        cursor.execute(f'ALTER TABLE {table} ALTER COLUMN id SET DEFAULT nextval(%s)', [sequence])
-    return True
-
-
-def _advance_main_id_sequence(table_name, object_type_id=None, dry_run=False):
+def _advance_main_id_sequence(table_name, object_type_id=None, dry_run=False, at_least=None):
     """In main, move *table_name*'s id sequence past the ids its type has handed out, if it's behind them.
 
     A merge replays a branch's objects with their ids.  For a type created in the branch, main
     created the table at the merge, and before main continued the branch's sequence (see
     _continue_branch_id_sequence()), its sequence started from 1, so creating objects failed
     until it passed the merged ids.  The ids of objects deleted again, which the change records
-    of *object_type_id* still hold, count too, so main doesn't reuse them.  The sequence never
-    moves backwards.  Returns whether the sequence was (or, with *dry_run*, would be) moved.
+    of *object_type_id* still hold, count too, so main doesn't reuse them.  So does *at_least*,
+    an id handed out elsewhere.  The sequence never moves backwards.  Returns whether the
+    sequence was (or, with *dry_run*, would be) moved.
     """
     conn = connections[DEFAULT_DB_ALIAS]
     with conn.cursor() as cursor:
@@ -340,7 +305,7 @@ def _advance_main_id_sequence(table_name, object_type_id=None, dry_run=False):
         last_value, is_called = cursor.fetchone()
         next_id = last_value + 1 if is_called else last_value
         cursor.execute(f'SELECT max(id) FROM {table}')
-        used = [cursor.fetchone()[0]]
+        used = [cursor.fetchone()[0], at_least]
         if object_type_id is not None:
             cursor.execute(
                 f'SELECT max(changed_object_id) FROM {conn.ops.quote_name(ObjectChange._meta.db_table)} '
@@ -370,14 +335,21 @@ def _continue_branch_id_sequence(conn, table_name):
     branch = applying_branch()
     if branch is None:
         return
-    branch_table = f'{conn.ops.quote_name(branch.schema_name)}.{conn.ops.quote_name(table_name)}'
+    # The branch's own table, read over the branch's connection: it may be in another database.
+    branch_conn = connections[branch.connection_name]
+    with branch_conn.cursor() as cursor:
+        cursor.execute(
+            "SELECT pg_sequence_last_value(pg_get_serial_sequence(to_regclass(%s)::text, 'id')::regclass)",
+            [_qualified_name(branch_conn, cursor, table_name)],
+        )
+        last = cursor.fetchone()[0]
+    if last is None:
+        return
     with conn.cursor() as cursor:
         cursor.execute(
-            'SELECT setval(seq, last) FROM ('
-            "SELECT pg_get_serial_sequence(%s, 'id')::regclass AS seq, "
-            "pg_sequence_last_value(pg_get_serial_sequence(to_regclass(%s)::text, 'id')::regclass) AS last"
-            ') s WHERE seq IS NOT NULL AND last IS NOT NULL',
-            [table_name, branch_table],
+            "SELECT setval(seq, %s) FROM (SELECT pg_get_serial_sequence(%s, 'id')::regclass AS seq) s "
+            'WHERE seq IS NOT NULL',
+            [last, table_name],
         )
 
 
@@ -3541,7 +3513,6 @@ class CustomObjectType(NetBoxModel):
         with _get_schema_connection().schema_editor() as schema_editor:
             _drop_through_view(schema_editor.connection, model._meta.db_table)
             schema_editor.create_model(model)
-            _share_main_id_sequence(schema_editor.connection, model._meta.db_table)
             _continue_branch_id_sequence(schema_editor.connection, model._meta.db_table)
 
         self._store_base_column_snapshot(model)
@@ -3935,8 +3906,10 @@ def _rename_objectchange_field_key(fi, old_name, new_name):
     if not is_branching_enabled():
         return
 
+    from netbox_branching.models import ChangeDiff
+
     cd_sql = (
-        'UPDATE netbox_branching_changediff '
+        f'UPDATE {connections[DEFAULT_DB_ALIAS].ops.quote_name(ChangeDiff._meta.db_table)} '
         'SET {col} = ({col} - %s) || jsonb_build_object(%s, {col}->%s) '
         'WHERE object_type_id = %s AND {col} IS NOT NULL AND {col} ? %s'
     )

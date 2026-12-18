@@ -15,7 +15,7 @@ import os
 import time
 
 from django.contrib.auth import get_user_model
-from django.db import connections
+from django.db import connection, connections
 from django.test import TransactionTestCase, tag
 
 from netbox_custom_objects.tests.base import (
@@ -67,6 +67,29 @@ def _provision_branch(name, merge_strategy=None, user=None, timeout=None):
             return branch
         time.sleep(0.1)
     raise TimeoutError(f'Branch {name!r} did not reach READY within {timeout:.0f} s (status={branch.status!r})')
+
+
+def own_schema(branch=None):
+    """The connection reaching *branch*'s own tables, or main's without a branch, and the
+    quoted name of the schema they are in there."""
+    conn = connection if branch is None else connections[branch.connection_name]
+    with conn.cursor() as cursor:
+        cursor.execute('SELECT quote_ident(current_schema())')
+        return conn, cursor.fetchone()[0]
+
+
+def own_table(branch, table):
+    """The connection reaching *branch*'s own tables, or main's without a branch, and *table*
+    qualified so that it can't resolve to another schema's table."""
+    conn, schema = own_schema(branch)
+    return conn, f'{schema}.{conn.ops.quote_name(table)}'
+
+
+def drop_own_table(branch, table, missing_ok=False):
+    """Drop *branch*'s own copy of *table*."""
+    conn, name = own_table(branch, table)
+    with conn.cursor() as cursor:
+        cursor.execute(f'DROP TABLE {"IF EXISTS " if missing_ok else ""}{name}')
 
 
 def _close_branch_connections():

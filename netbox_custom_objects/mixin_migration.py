@@ -91,22 +91,6 @@ def _actual_column_names(table_name, using=DEFAULT_DB_ALIAS):
         return {col.name for col in conn.introspection.get_table_description(cursor, table_name)}
 
 
-def _branch_schema_exists(schema_name, using=DEFAULT_DB_ALIAS):
-    """
-    Return True if *schema_name* is a real PostgreSQL schema in the database.
-
-    Queried via the *default* connection's catalog, not the branch's own
-    connection -- a branch connection's search path falls through to main
-    when its own schema doesn't exist, so introspecting through it would
-    silently report main's tables instead of raising. information_schema
-    is per-database (not per-schema), so it's visible regardless of which
-    schema is actually live.
-    """
-    with connections[using].cursor() as cursor:
-        cursor.execute('SELECT 1 FROM information_schema.schemata WHERE schema_name = %s', [schema_name])
-        return cursor.fetchone() is not None
-
-
 def _can_auto_add(field):
     """
     Return True if it is safe to ADD COLUMN for *field* on a table that
@@ -405,13 +389,19 @@ def heal_branch(branch, verbosity=1, dry_run=False):
 
 def heal_id_sequences(using, verbosity=1, dry_run=False):
     """
-    Number a branch's custom object tables from main's id sequences.
+    Move main's id sequences past the ids a branch's custom object tables hold.
 
-    A sync used to create the table of a type main created after the branch with
-    its own sequence, so the branch and main handed out the same ids.  See
-    _share_main_id_sequence().  Returns the number of tables changed.
+    Before netbox-branching 2.0 gave every object created in a branch an id from main, a
+    sync could create the table of a type main created after the branch with a sequence of
+    its own, so the branch numbered rows with ids main had yet to hand out.  Returns the
+    number of sequences moved.
     """
-    from netbox_custom_objects.models import CustomObjectType, _share_main_id_sequence, _table_exists
+    from netbox_custom_objects.models import (
+        CustomObjectType,
+        _advance_main_id_sequence,
+        _qualified_name,
+        _table_exists,
+    )
 
     conn = connections[using]
     healed = 0
@@ -419,12 +409,15 @@ def heal_id_sequences(using, verbosity=1, dry_run=False):
         table_name = cot.get_database_table_name()
         if not _table_exists(table_name, conn):
             continue
-        if _share_main_id_sequence(conn, table_name, dry_run=dry_run):
+        with conn.cursor() as cursor:
+            cursor.execute(f'SELECT max(id) FROM {_qualified_name(conn, cursor, table_name)}')
+            highest = cursor.fetchone()[0]
+        if highest is not None and _advance_main_id_sequence(table_name, dry_run=dry_run, at_least=highest):
             healed += 1
             if verbosity >= 1:
                 logger.info(
-                    "upgrade_custom_objects: %s table %r to number its rows from main's id sequence",
-                    'would change' if dry_run else 'changed',
+                    "upgrade_custom_objects: %s main's id sequence for table %r past a branch's ids",
+                    'would move' if dry_run else 'moved',
                     table_name,
                 )
     return healed
@@ -463,7 +456,7 @@ def heal_main_id_sequences(verbosity=1, dry_run=False, cots=None):
 
 def heal_all_branches(verbosity=1, dry_run=False):
     """
-    Run heal_branch() for every Branch that has a real PostgreSQL schema.
+    Run heal_branch() for every Branch that has a dataset.
 
     Called unconditionally from the main upgrade path (the post_migrate
     signal handler in __init__.py, and the upgrade_custom_objects management
@@ -486,14 +479,11 @@ def heal_all_branches(verbosity=1, dry_run=False):
     its schema and is a healing candidate, but two further checks are needed
     before actually touching one:
 
-    - FAILED can mean provisioning itself failed after the schema was
-      created (or the schema was since dropped) -- its status alone doesn't
-      guarantee a live schema the way READY etc. do. Verified explicitly via
-      _branch_schema_exists() rather than assumed from status, since healing
-      through a branch connection whose schema doesn't exist would silently
-      introspect and alter *main*'s tables instead (see that helper's
-      docstring) -- exactly the kind of silent cross-branch corruption this
-      sweep must not risk.
+    - FAILED can mean provisioning itself failed, so its status alone doesn't
+      guarantee a dataset the way READY etc. do. ``Branch.provisioned`` says
+      whether there is one. It matters: under netbox-branching's schema
+      backend, a branch connection whose schema doesn't exist falls through
+      to main, so healing through it would alter *main*'s tables.
     - A branch with pending migrations has an ORM that may not match its
       actual (outdated) schema yet -- heal_cot() could misdiagnose drift, or
       the branch's schema might be missing entire unrelated tables/columns
@@ -532,15 +522,14 @@ def heal_all_branches(verbosity=1, dry_run=False):
     for branch in Branch.objects.exclude(status__in=no_schema_statuses):
         total += 1
 
-        if not _branch_schema_exists(branch.schema_name):
+        if not branch.provisioned:
             logger.warning(
-                'upgrade_custom_objects: skipping branch %r (id=%s, status=%s) -- schema %r '
-                'does not exist (likely a failed or interrupted provision); it will be healed '
-                'once it has a live schema.',
+                'upgrade_custom_objects: skipping branch %r (id=%s, status=%s) -- it has no '
+                'dataset (likely a failed or interrupted provision); it will be healed '
+                'once it has one.',
                 branch.name,
                 branch.pk,
                 branch.status,
-                branch.schema_name,
             )
             warnings += 1
             continue

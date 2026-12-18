@@ -3,16 +3,22 @@
 import unittest
 
 from django.apps import apps
-from django.db import connection as main_conn
-from django.db import transaction
+from django.db import connections, transaction
 from django.utils import timezone
 
 from core.models import ObjectType
 from dcim.models import Site
-from netbox.plugins import get_plugin_config
 from netbox_custom_objects.models import CustomObjectType, CustomObjectTypeField
 
-from .base import HAS_BRANCHING, BranchingTestBase, _make_request, _provision_branch, _TestBase
+from .base import (
+    HAS_BRANCHING,
+    BranchingTestBase,
+    _make_request,
+    _provision_branch,
+    _TestBase,
+    drop_own_table,
+    own_table,
+)
 
 if HAS_BRANCHING:
     from netbox_branching.utilities import activate_branch
@@ -30,7 +36,6 @@ class DeleteThroughRowsInBranchTestCase(BranchingTestBase, _TestBase):
             self.cot = CustomObjectType.objects.create(name='holder', slug='holders')
             CustomObjectTypeField.objects.create(custom_object_type=self.cot, name='name', type='text', primary=True)
             self.holder = self._model().objects.create(name='holder-1')
-        self.main_schema = get_plugin_config('netbox_branching', 'main_schema')
 
     def _cot(self, cot=None):
         return CustomObjectType.objects.get(pk=(cot or self.cot).pk)
@@ -55,9 +60,11 @@ class DeleteThroughRowsInBranchTestCase(BranchingTestBase, _TestBase):
         self._model().objects.get(pk=self.holder.pk).sites.add(self.site)
         return field
 
-    def _rows_in(self, schema, table, column='source_id', pk=None):
-        with main_conn.cursor() as cursor:
-            cursor.execute(f'SELECT count(*) FROM "{schema}"."{table}" WHERE {column} = %s', [pk or self.holder.pk])
+    def _rows_in(self, branch, table, column='source_id', pk=None):
+        """The rows in *branch*'s own copy of *table*, or in main's without a branch."""
+        conn, name = own_table(branch, table)
+        with conn.cursor() as cursor:
+            cursor.execute(f'SELECT count(*) FROM {name} WHERE {column} = %s', [pk or self.holder.pk])
             return cursor.fetchone()[0]
 
     def _delete_holder_in_branch(self):
@@ -74,7 +81,7 @@ class DeleteThroughRowsInBranchTestCase(BranchingTestBase, _TestBase):
 
         self._delete_holder_in_branch()
 
-        self.assertEqual(self._rows_in(self.branch.schema_name, field.through_table_name), 0)
+        self.assertEqual(self._rows_in(self.branch, field.through_table_name), 0)
 
     def test_field_existing_before_branch(self):
         with event_tracking(_make_request(self.user)):
@@ -83,8 +90,8 @@ class DeleteThroughRowsInBranchTestCase(BranchingTestBase, _TestBase):
 
         self._delete_holder_in_branch()
 
-        self.assertEqual(self._rows_in(self.branch.schema_name, field.through_table_name), 0)
-        self.assertEqual(self._rows_in(self.main_schema, field.through_table_name), 1)
+        self.assertEqual(self._rows_in(self.branch, field.through_table_name), 0)
+        self.assertEqual(self._rows_in(None, field.through_table_name), 1)
 
     def test_polymorphic_field_created_in_branch(self):
         self._provision_branch()
@@ -98,7 +105,7 @@ class DeleteThroughRowsInBranchTestCase(BranchingTestBase, _TestBase):
 
         self._delete_holder_in_branch()
 
-        self.assertEqual(self._rows_in(self.branch.schema_name, field.through_table_name), 0)
+        self.assertEqual(self._rows_in(self.branch, field.through_table_name), 0)
 
     def test_target_of_field_existing_before_branch(self):
         with event_tracking(_make_request(self.user)):
@@ -116,8 +123,8 @@ class DeleteThroughRowsInBranchTestCase(BranchingTestBase, _TestBase):
 
         self._delete_holder_in_branch()
 
-        self.assertEqual(self._rows_in(self.branch.schema_name, field.through_table_name, 'target_id'), 0)
-        self.assertEqual(self._rows_in(self.main_schema, field.through_table_name, 'target_id'), 1)
+        self.assertEqual(self._rows_in(self.branch, field.through_table_name, 'target_id'), 0)
+        self.assertEqual(self._rows_in(None, field.through_table_name, 'target_id'), 1)
 
     def test_target_of_field_queries_in_main_after_branch_delete(self):
         with event_tracking(_make_request(self.user)):
@@ -237,21 +244,20 @@ class DeleteThroughRowsInBranchTestCase(BranchingTestBase, _TestBase):
             field = self._add_sites_field()
             self._model().objects.get(pk=self.holder.pk).delete()
 
-        self.assertEqual(self._rows_in(self.branch.schema_name, field.through_table_name), 0)
+        self.assertEqual(self._rows_in(self.branch, field.through_table_name), 0)
 
     def test_target_deleted_in_branch_without_copy_keeps_main_rows(self):
         with event_tracking(_make_request(self.user)):
             field = self._add_sites_field()
         self._provision_branch()
         # As in a branch provisioned before netbox-branching 1.2.4: no copy of the table.
-        with main_conn.cursor() as cursor:
-            cursor.execute(f'DROP TABLE "{self.branch.schema_name}"."{field.through_table_name}"')
+        drop_own_table(self.branch, field.through_table_name)
         # No request: with one, core's change logging removes the Site from the field, and like
         # any change to the field's values in such a branch, that goes to main's table.
         with activate_branch(self.branch):
             Site.objects.get(pk=self.site.pk).delete()
 
-        self.assertEqual(self._rows_in(self.main_schema, field.through_table_name), 1)
+        self.assertEqual(self._rows_in(None, field.through_table_name), 1)
 
     def test_field_deleted_in_branch_keeps_main_rows(self):
         with event_tracking(_make_request(self.user)):
@@ -263,15 +269,14 @@ class DeleteThroughRowsInBranchTestCase(BranchingTestBase, _TestBase):
 
         self._delete_holder_in_branch()
 
-        self.assertEqual(self._rows_in(self.main_schema, field.through_table_name), 1)
+        self.assertEqual(self._rows_in(None, field.through_table_name), 1)
 
     def test_branch_class_registered_keeps_main_rows(self):
         with event_tracking(_make_request(self.user)):
             field = self._add_sites_field()
         self._provision_branch()
         # As in a branch provisioned before netbox-branching 1.2.4: no copy of the table.
-        with main_conn.cursor() as cursor:
-            cursor.execute(f'DROP TABLE "{self.branch.schema_name}"."{field.through_table_name}"')
+        drop_own_table(self.branch, field.through_table_name)
         # As after a restart whose first request is in the branch: the branch's class is registered.
         CustomObjectType.clear_model_cache()
         branch, request = self._in_branch()
@@ -280,7 +285,7 @@ class DeleteThroughRowsInBranchTestCase(BranchingTestBase, _TestBase):
             self.assertIs(apps.get_model('netbox_custom_objects', model._meta.model_name), model)
             model.objects.get(pk=self.holder.pk).delete()
 
-        self.assertEqual(self._rows_in(self.main_schema, field.through_table_name), 1)
+        self.assertEqual(self._rows_in(None, field.through_table_name), 1)
 
     def _rename_field_in_branch(self, field, name):
         branch, request = self._in_branch()
@@ -290,8 +295,8 @@ class DeleteThroughRowsInBranchTestCase(BranchingTestBase, _TestBase):
             field.save()
         return field
 
-    def _site_rows_in(self, schema, table):
-        return self._rows_in(schema, table, column='target_id', pk=self.site.pk)
+    def _site_rows_in(self, branch, table):
+        return self._rows_in(branch, table, column='target_id', pk=self.site.pk)
 
     def test_target_deleted_in_branch_after_field_renamed_keeps_main_rows(self):
         with event_tracking(_make_request(self.user)):
@@ -305,8 +310,8 @@ class DeleteThroughRowsInBranchTestCase(BranchingTestBase, _TestBase):
         with branch, request:
             Site.objects.get(pk=self.site.pk).delete()
 
-        self.assertEqual(self._site_rows_in(self.branch.schema_name, renamed.through_table_name), 0)
-        self.assertEqual(self._site_rows_in(self.main_schema, field.through_table_name), 1)
+        self.assertEqual(self._site_rows_in(self.branch, renamed.through_table_name), 0)
+        self.assertEqual(self._site_rows_in(None, field.through_table_name), 1)
 
     def test_target_deleted_in_branch_after_field_renamed_without_request_keeps_main_rows(self):
         with event_tracking(_make_request(self.user)):
@@ -317,8 +322,8 @@ class DeleteThroughRowsInBranchTestCase(BranchingTestBase, _TestBase):
         with activate_branch(self.branch):
             Site.objects.get(pk=self.site.pk).delete()
 
-        self.assertEqual(self._site_rows_in(self.branch.schema_name, renamed.through_table_name), 0)
-        self.assertEqual(self._site_rows_in(self.main_schema, field.through_table_name), 1)
+        self.assertEqual(self._site_rows_in(self.branch, renamed.through_table_name), 0)
+        self.assertEqual(self._site_rows_in(None, field.through_table_name), 1)
 
     def test_field_renamed_back_in_branch(self):
         with event_tracking(_make_request(self.user)):
@@ -327,7 +332,7 @@ class DeleteThroughRowsInBranchTestCase(BranchingTestBase, _TestBase):
         self._rename_field_in_branch(field, 'hosts')
         self._rename_field_in_branch(field, 'sites')
 
-        self.assertEqual(self._site_rows_in(self.branch.schema_name, field.through_table_name), 1)
+        self.assertEqual(self._site_rows_in(self.branch, field.through_table_name), 1)
         branch, request = self._in_branch()
         with branch, request:
             self.assertEqual(list(self._model().objects.get(pk=self.holder.pk).sites.all()), [self.site])
@@ -342,17 +347,16 @@ class DeleteThroughRowsInBranchTestCase(BranchingTestBase, _TestBase):
             CustomObjectTypeField.objects.get(pk=field.pk).delete()
 
         # Both names are left as empty views, so main's class can't reach main's table through them.
-        with main_conn.cursor() as cursor:
+        with connections[self.branch.connection_name].cursor() as cursor:
             cursor.execute(
                 'SELECT c.relname, c.relkind FROM pg_catalog.pg_class c '
-                'JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace '
-                'WHERE n.nspname = %s AND c.relname IN (%s, %s)',
-                [self.branch.schema_name, field.through_table_name, renamed.through_table_name],
+                'WHERE c.relnamespace = current_schema()::regnamespace AND c.relname IN (%s, %s)',
+                [field.through_table_name, renamed.through_table_name],
             )
             self.assertEqual(
                 sorted(cursor.fetchall()), sorted([(field.through_table_name, 'v'), (renamed.through_table_name, 'v')])
             )
-        self.assertEqual(self._site_rows_in(self.main_schema, field.through_table_name), 1)
+        self.assertEqual(self._site_rows_in(None, field.through_table_name), 1)
 
     def test_target_deleted_in_branch_after_field_deleted_keeps_main_rows(self):
         with event_tracking(_make_request(self.user)):
@@ -367,7 +371,7 @@ class DeleteThroughRowsInBranchTestCase(BranchingTestBase, _TestBase):
         with branch, request:
             Site.objects.get(pk=self.site.pk).delete()
 
-        self.assertEqual(self._site_rows_in(self.main_schema, field.through_table_name), 1)
+        self.assertEqual(self._site_rows_in(None, field.through_table_name), 1)
 
     def test_target_deleted_in_branch_after_field_renamed_and_deleted_keeps_main_rows(self):
         with event_tracking(_make_request(self.user)):
@@ -379,7 +383,7 @@ class DeleteThroughRowsInBranchTestCase(BranchingTestBase, _TestBase):
             CustomObjectTypeField.objects.get(pk=field.pk).delete()
             Site.objects.get(pk=self.site.pk).delete()
 
-        self.assertEqual(self._site_rows_in(self.main_schema, field.through_table_name), 1)
+        self.assertEqual(self._site_rows_in(None, field.through_table_name), 1)
 
     def test_name_reused_in_branch_after_field_deleted(self):
         with event_tracking(_make_request(self.user)):
@@ -396,4 +400,4 @@ class DeleteThroughRowsInBranchTestCase(BranchingTestBase, _TestBase):
             )
             self.assertEqual(list(self._model().objects.get(pk=self.holder.pk).sites.all()), [])
 
-        self.assertEqual(self._site_rows_in(self.main_schema, field.through_table_name), 1)
+        self.assertEqual(self._site_rows_in(None, field.through_table_name), 1)
