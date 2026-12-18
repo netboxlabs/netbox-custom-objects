@@ -533,6 +533,31 @@ POLY_M2M_SIDECAR_KEY = '__nco_poly_m2m_fields__'
 _taggable_manager_patch_lock = threading.Lock()
 
 
+@functools.cache
+def _through_table_stub(through_table):
+    """A model naming *through_table* and its id column, for allocating its primary keys."""
+    from django.apps.registry import Apps
+
+    class Meta:
+        app_label = APP_LABEL
+        apps = Apps()
+        db_table = through_table
+        managed = False
+
+    return type('ThroughTableStub', (models.Model,), {'__module__': __name__, 'Meta': Meta})
+
+
+def _allocate_through_ids(schema_conn, through_table, count):
+    """Ids for *count* rows inserted into *through_table* outside the ORM, or None to let the
+    table number them.  In a branch they come from main, as an ORM insert's would."""
+    try:
+        from utilities.pk_allocation import allocate_pks
+    except ImportError:
+        # COMPAT(netbox<4.8): no primary key allocators.
+        return None
+    return allocate_pks(_through_table_stub(through_table), count, using=schema_conn.alias)
+
+
 def _apply_poly_m2m_rows(schema_conn, through_table, co_pk, rows):
     """Insert polymorphic M2M *rows* into *through_table* on *schema_conn*,
     set-style (clear existing for *co_pk* first).  ContentType resolved by
@@ -573,9 +598,14 @@ def _apply_poly_m2m_rows(schema_conn, through_table, co_pk, rows):
             [co_pk],
         )
         if values:
+            columns = ['source_id', 'content_type_id', 'object_id']
+            if ids := _allocate_through_ids(schema_conn, through_table, len(values)):
+                columns.insert(0, 'id')
+                values = [[pk, *row] for pk, row in zip(ids, values, strict=True)]
+            placeholders = f'({", ".join(["%s"] * len(columns))})'
             cursor.execute(
-                f'INSERT INTO "{through_table}" (source_id, content_type_id, object_id) VALUES '
-                + ', '.join(['(%s, %s, %s)'] * len(values)),
+                f'INSERT INTO "{through_table}" ({", ".join(columns)}) VALUES '
+                + ', '.join([placeholders] * len(values)),
                 [value for row in values for value in row],
             )
     # All rows dropped — flag it.  A CO with poly-M2M data should land with at

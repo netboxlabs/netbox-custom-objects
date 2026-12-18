@@ -22,7 +22,14 @@ from netbox_custom_objects.models import (
     shadow_main_tables,
 )
 
-from .base import HAS_BRANCHING, BranchingTestBase, _make_request, _provision_branch, _TestBase
+from .base import (
+    HAS_BRANCHING,
+    BranchingTestBase,
+    _make_request,
+    _provision_branch,
+    _TestBase,
+    requires_fall_through,
+)
 from .test_exempt_models import OLD_DOCS_MODELS, _exempt
 
 if HAS_BRANCHING:
@@ -243,6 +250,7 @@ class BranchDeleteWithMainSchemaTestCase(BranchingTestBase, _TestBase):
         with activate_branch(branch):
             self.assertEqual(list(self._model(cot).objects.get(name='holder-1').sites.all()), [self.other_site])
 
+    @requires_fall_through
     def test_type_created_in_main_after_branch_with_exempt_definitions(self):
         self.enterContext(_exempt(OLD_DOCS_MODELS))
         # netbox-branching sets the object types' features from exempt_models at startup, and

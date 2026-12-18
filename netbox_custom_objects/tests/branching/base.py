@@ -13,6 +13,7 @@ cannot be rolled back inside a single SAVEPOINT-based transaction.
 import logging
 import os
 import time
+from unittest import skipUnless
 
 from django.contrib.auth import get_user_model
 from django.db import connection, connections
@@ -100,11 +101,14 @@ def _close_branch_connections():
     pass; we log at DEBUG so a genuine bug isn't silently hidden but normal
     multi-pass teardown stays quiet.
     """
-    from django.db.utils import DatabaseError
+    from django.db.utils import ConnectionDoesNotExist, DatabaseError
 
     for branch in Branch.objects.all():
         try:
             connections[branch.connection_name].close()
+        except ConnectionDoesNotExist:
+            # Deprovisioned, on a backend whose branches are databases of their own.
+            continue
         except DatabaseError:
             logger.debug(
                 'failed to close branch connection %r',
@@ -145,3 +149,16 @@ class BranchingTestBase(TransactionCleanupMixin):
             ChangeDiff.objects.all().delete()
         # → TransactionCleanupMixin.tearDown() → TransactionTestCase
         super().tearDown()
+
+
+def branches_fall_through_to_main():
+    """Whether a branch reads main's table when it has none of its own, as a schema does."""
+    from netbox_branching.backends import SchemaBranchingBackend, get_branching_backend
+
+    return isinstance(get_branching_backend(), SchemaBranchingBackend)
+
+
+requires_fall_through = skipUnless(
+    is_branching_enabled() and branches_fall_through_to_main(),
+    "the branching backend's branches don't fall through to main's tables",
+)

@@ -14,6 +14,7 @@ from .base import (
     _TestBase,
     drop_own_table,
     own_table,
+    requires_fall_through,
 )
 
 if HAS_BRANCHING:
@@ -115,6 +116,7 @@ class MultiObjectFieldSyncedIntoBranchTestCase(BranchingTestBase, _TestBase):
             [self.site_a.pk, self.site_b.pk],
         )
 
+    @requires_fall_through
     def test_deleting_object_in_branch_without_its_own_copy_keeps_main_rows(self):
         self._drop_branch_copy()
 
