@@ -5,6 +5,7 @@ release of Custom Objects. Add a row for every release, newest first.
 
 | Plugin Version | Minimum NetBox Version | Maximum NetBox Version | Minimum Python |
 |----------------|------------------------|------------------------|----------------|
+| 1.1.0-beta1 | 4.5.2 | 4.8.x | 3.12 |
 | 1.0.1 | 4.5.2 | 4.7.x | 3.12 |
 | 1.0.0 | 4.5.2 | 4.7.x | 3.12 |
 | 0.7.2 | 4.5.2 | 4.7.x | 3.12 |
